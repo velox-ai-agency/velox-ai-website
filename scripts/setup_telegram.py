@@ -285,8 +285,48 @@ async def main() -> int:
         action="store_true",
         help="Write a random TELEGRAM_WEBHOOK_SECRET into .env (never printed)",
     )
+    parser.add_argument(
+        "--set-token",
+        action="store_true",
+        help="Prompt for the bot token and write it into .env without echoing it",
+    )
     parser.add_argument("--port", type=int, default=8000, help="Local app port")
     args = parser.parse_args()
+
+    if args.set_token:
+        # getpass so the token is not echoed, and written straight into .env so
+        # it reaches neither the shell history nor a chat transcript. A leaked
+        # bot token lets anyone read every message the bot receives.
+        import getpass
+
+        if not sys.stdin.isatty():
+            # Without a terminal getpass falls back to echoing the input, which
+            # defeats the point, and raises EOFError when there is no input at
+            # all. Better to say so than to print a traceback.
+            _fail(
+                "no terminal available, so the token cannot be hidden.\n"
+                "       Run this in your own shell, or add the line to .env by "
+                "hand:\n"
+                "       TELEGRAM_BOT_TOKEN=<token>"
+            )
+            return 1
+        try:
+            value = getpass.getpass("Bot token (input hidden): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            _fail("cancelled")
+            return 1
+        if not value:
+            _fail("nothing entered")
+            return 1
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", value):
+            _warn("that does not look like a bot token (<digits>:<chars>); using it anyway")
+        if not set_env_var("TELEGRAM_BOT_TOKEN", value):
+            _fail(".env not found; create it with scripts/setup_env.py first")
+            return 1
+        _ok("TELEGRAM_BOT_TOKEN written to .env (value not shown)")
+        print("       now run --check to verify it")
+        return 0
 
     if args.generate_secret:
         value = secrets.token_urlsafe(32)

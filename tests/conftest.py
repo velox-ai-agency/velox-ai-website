@@ -92,6 +92,23 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
     await _purge()
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_webhook_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the suite as if no webhook secret were configured.
+
+    The secret is a deployment setting, and it is checked before the update is
+    parsed. A developer or CI box with TELEGRAM_WEBHOOK_SECRET in .env would
+    therefore have every test that posts an update silently rejected — the
+    handler returns 200 by design, so the failure surfaces as "nothing was
+    buffered" rather than as an auth error, which is a confusing place to end
+    up. Pinning it here keeps the pipeline tests testing the pipeline.
+
+    The secret itself stays under test: ``test_webhooks.py`` sets its own value
+    and asserts both the accepted and the rejected header.
+    """
+    monkeypatch.setattr(settings, "telegram_webhook_secret", "")
+
+
 async def run_worker_once() -> None:
     """Run the ARQ worker in burst mode until the queue is drained."""
     from arq.worker import Worker
