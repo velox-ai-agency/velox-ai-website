@@ -123,6 +123,40 @@ class Settings(BaseSettings):
         description="Safety TTL on debounce buffers so orphans cannot accumulate",
     )
 
+    # Perceived latency. The model chain takes 30-60s, and a customer watching
+    # silence for that long concludes the bot is dead no matter how good the
+    # answer turns out to be. These control the feedback sent while it works.
+    typing_refresh_seconds: float = Field(
+        default=4.0,
+        description=(
+            "How often to re-send the typing signal. Telegram expires it after "
+            "about 5 seconds, so it has to be refreshed to stay visible."
+        ),
+    )
+    acknowledge_after_seconds: float = Field(
+        default=10.0,
+        description=(
+            "Send a short text acknowledgement when no reply has been produced "
+            "within this many seconds, so the delay is never silent."
+        ),
+    )
+    acknowledge_text: str = Field(
+        default="ثانية واحدة، بجهزلك الرد 🙏",
+        description=(
+            "Acknowledgement text. Kept short and non-committal: it must not "
+            "state any business fact, since it is sent without consulting the "
+            "knowledge base."
+        ),
+    )
+    failure_text: str = Field(
+        default="معلش، حصلت مشكلة مؤقتة عندي. هحوّلك لموظف خدمة العملاء يكمل معاك.",
+        description=(
+            "Sent when no reply could be produced at all. Without it, a customer "
+            "who already received an acknowledgement is left waiting forever, "
+            "which is worse than never having been told anything."
+        ),
+    )
+
     # Tenancy
     default_tenant_slug: str = Field(
         default="default",

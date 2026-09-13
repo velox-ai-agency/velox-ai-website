@@ -16,6 +16,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.database import async_session_factory
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -262,7 +263,9 @@ class TestFlushSessionReplies:
 
         assert result["status"] == "ok"
         assert result["reply"] == "llm_failed"
-        assert stub_llm == [], "nothing should be sent when no reply was generated"
+        # Only the failure notice. No reply was generated, but the customer has
+        # already been told one is coming, so silence now reads as a dead bot.
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, settings.failure_text)]
 
         async with async_session_factory() as session:
             roles = (
@@ -288,7 +291,7 @@ class TestFlushSessionReplies:
         result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
 
         assert result["reply"] == "error"
-        assert stub_llm == []
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, settings.failure_text)]
 
     async def test_delivery_failure_keeps_the_stored_reply(
         self, tenant_id, monkeypatch, stub_llm
@@ -314,3 +317,145 @@ class TestFlushSessionReplies:
                 )
             ).scalar_one()
         assert content == FAKE_REPLY
+
+
+class TestPerceivedLatency:
+    """The customer must never be left watching silence.
+
+    The model chain takes 30-60s. Against the live bot a customer sent one
+    message and saw nothing at all for 34 seconds, which is indistinguishable
+    from a bot that is down — that, not the answer quality, was the reported
+    problem.
+    """
+
+    @staticmethod
+    def _slow_reply(seconds: float):
+        """A completion that takes long enough for the feedback timers to fire."""
+
+        async def _completion(
+            messages: list[dict[str, str]], **kwargs: Any
+        ) -> CompletionResult:
+            await asyncio.sleep(seconds)
+            return CompletionResult(
+                text=FAKE_REPLY, model=FAKE_MODEL, completion_tokens=11
+            )
+
+        return _completion
+
+    async def test_typing_is_signalled_while_the_model_works(
+        self, tenant_id, stub_llm, presence_calls, monkeypatch
+    ) -> None:
+        """The chat must show activity rather than nothing."""
+        monkeypatch.setattr(
+            "app.services.replies.chat_completion", self._slow_reply(0.05)
+        )
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+        await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert presence_calls, "no typing signal was sent while the model worked"
+        assert presence_calls[0] == (TEST_CHANNEL, TEST_PEER)
+
+    async def test_a_fast_reply_is_not_acknowledged(self, tenant_id, stub_llm) -> None:
+        """Feedback must not turn a quick answer into two messages."""
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+        result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["reply"] == "sent"
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, FAKE_REPLY)]
+
+    async def test_a_slow_reply_is_acknowledged_first(
+        self, tenant_id, stub_llm, monkeypatch
+    ) -> None:
+        """A typing indicator is invisible once the chat is closed, so a long
+        delay needs a durable signal — and it has to arrive before the answer."""
+        monkeypatch.setattr(settings, "acknowledge_after_seconds", 0.05)
+        monkeypatch.setattr(
+            "app.services.replies.chat_completion", self._slow_reply(0.4)
+        )
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+        result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["reply"] == "sent"
+        assert stub_llm == [
+            (TEST_CHANNEL, TEST_PEER, settings.acknowledge_text),
+            (TEST_CHANNEL, TEST_PEER, FAKE_REPLY),
+        ]
+
+    async def test_the_acknowledgement_is_not_stored_as_a_turn(
+        self, tenant_id, stub_llm, monkeypatch
+    ) -> None:
+        """It is delivery feedback, not something the model said.
+
+        Storing it would feed the model its own placeholder as history on the
+        next reply and put words in its mouth about a conversation it never had.
+        """
+        monkeypatch.setattr(settings, "acknowledge_after_seconds", 0.05)
+        monkeypatch.setattr(
+            "app.services.replies.chat_completion", self._slow_reply(0.4)
+        )
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+        await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        # Without this the test passes when no acknowledgement was sent at all,
+        # which is the mutation it exists to catch.
+        assert stub_llm[0] == (TEST_CHANNEL, TEST_PEER, settings.acknowledge_text)
+
+        async with async_session_factory() as session:
+            stored = (
+                (
+                    await session.execute(
+                        select(Message.content).where(Message.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        assert settings.acknowledge_text not in stored
+        assert stored.count(FAKE_REPLY) == 1
+
+    async def test_a_channel_that_never_shows_presence_is_reported(
+        self, tenant_id, stub_llm, monkeypatch, caplog
+    ) -> None:
+        """A typing signal that never lands must not be silent.
+
+        It is invisible in the customer's chat whether or not it works, so
+        without a log line the only symptom is the dead silence this whole
+        change exists to remove.
+        """
+
+        async def _refused(channel: str, peer: str, **kwargs: Any) -> bool:
+            return False
+
+        monkeypatch.setattr("app.workers.tasks.send_presence", _refused)
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+
+        with caplog.at_level(logging.WARNING):
+            result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert any("reply.presence_failed" in record.message for record in caplog.records)
+        # The reply itself is unaffected: presence is a nicety, not a dependency.
+        assert result["reply"] == "sent"
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, FAKE_REPLY)]
+
+    async def test_a_dead_presence_channel_does_not_break_the_reply(
+        self, tenant_id, stub_llm, monkeypatch, caplog
+    ) -> None:
+        """A channel with no presence API at all must still deliver the answer.
+
+        The exception must also not escape the typing loop: a task that dies
+        that way is discarded by the gather in ``flush_session``, which stops
+        the retries and reports nothing.
+        """
+
+        async def _unsupported(channel: str, peer: str, **kwargs: Any) -> bool:
+            raise RuntimeError("channel has no presence concept")
+
+        monkeypatch.setattr("app.workers.tasks.send_presence", _unsupported)
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+
+        with caplog.at_level(logging.WARNING):
+            result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["reply"] == "sent"
+        assert any("reply.presence_failed" in record.message for record in caplog.records)

@@ -197,8 +197,21 @@ async def run_worker_once() -> None:
     await worker.async_run()
 
 
+@pytest.fixture
+def presence_calls() -> list[tuple[str, str]]:
+    """Typing signals recorded by ``stub_llm``.
+
+    Requested by name in the tests that assert on perceived-latency behaviour;
+    it exists as its own fixture so that widening ``stub_llm``'s return value
+    did not have to break the tests already asserting on deliveries.
+    """
+    return []
+
+
 @pytest.fixture(autouse=True)
-def stub_llm(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
+def stub_llm(
+    monkeypatch: pytest.MonkeyPatch, presence_calls: list[tuple[str, str]]
+) -> list[tuple[str, str, str]]:
     """Keep the suite off the network and record what would have been sent.
 
     Autouse so that no test can accidentally reach a live model provider or channel
@@ -217,9 +230,14 @@ def stub_llm(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
         sent.append((channel, peer, text))
         return True
 
+    async def _fake_presence(channel: str, peer: str, **kwargs: Any) -> bool:
+        presence_calls.append((channel, peer))
+        return True
+
     # Patched where they are looked up, not where they are defined.
     monkeypatch.setattr("app.services.replies.chat_completion", _fake_completion)
     monkeypatch.setattr("app.workers.tasks.send_reply", _fake_send)
+    monkeypatch.setattr("app.workers.tasks.send_presence", _fake_presence)
     return sent
 
 

@@ -4,6 +4,7 @@ The webhook only buffers messages; everything expensive happens here so the HTTP
 response never waits on I/O beyond a couple of Redis round-trips.
 """
 
+import asyncio
 import logging
 from typing import Any
 from uuid import UUID
@@ -15,13 +16,66 @@ from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.logging import configure_logging
 from app.models.message import Message
-from app.services.channels import send_reply
+from app.services.channels import send_presence, send_reply
 from app.services.conversations import get_or_create_conversation
 from app.services.debounce import drain_buffer
 from app.services.llm import LLMError
 from app.services.replies import build_reply, persist_assistant_message
 
 logger = logging.getLogger(__name__)
+
+
+async def _keep_typing(
+    channel: str, peer: str, stop: asyncio.Event, health: list[bool]
+) -> None:
+    """Re-send the typing signal until ``stop`` is set.
+
+    Telegram expires the indicator after about five seconds, so sending it once
+    would leave the customer watching nothing for the remaining half minute.
+
+    Args:
+        channel: Messaging channel.
+        peer: Channel-side recipient.
+        stop: Set when the reply is done and the signal should stop.
+        health: Appended to with each attempt's outcome. A typing signal leaves
+            no trace anywhere when it works and none when it fails, so without
+            this a channel that never showed presence is indistinguishable from
+            one that always did.
+    """
+    while not stop.is_set():
+        try:
+            health.append(await send_presence(channel, peer))
+        except Exception:
+            # Recorded as a failure rather than allowed to kill the loop: a task
+            # that dies here is swallowed by the gather in ``flush_session``, so
+            # the retries stop and nothing is reported — the same invisibility
+            # this list exists to prevent.
+            logger.debug(
+                "reply.presence_error channel=%s peer=%s", channel, peer, exc_info=True
+            )
+            health.append(False)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=settings.typing_refresh_seconds)
+        except TimeoutError:
+            continue
+
+
+async def _acknowledge_if_slow(channel: str, peer: str, stop: asyncio.Event) -> None:
+    """Send one acknowledgement if the reply has not arrived in time.
+
+    A typing indicator is invisible once the chat is closed, so this is the
+    durable signal that the bot is alive and working. Deliberately not persisted
+    as an assistant turn: it is delivery feedback rather than something the
+    model said, and writing it into the history would feed it back as context on
+    the next reply.
+    """
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=settings.acknowledge_after_seconds)
+    except TimeoutError:
+        sent = await send_reply(channel, peer, settings.acknowledge_text)
+        logger.info(
+            "reply.acknowledged channel=%s peer=%s sent=%s", channel, peer, sent
+        )
 
 
 async def _reply_and_deliver(
@@ -124,11 +178,41 @@ async def flush_session(
     )
 
     # The model call is the slow part, so it runs against a fresh session rather
-    # than holding one open across a multi-second network round-trip.
-    async with async_session_factory() as session:
-        outcome = await _reply_and_deliver(
-            session, tenant_uuid, conversation_id, channel, peer
-        )
+    # than holding one open across a multi-second network round-trip. Customer
+    # feedback runs alongside it: without it the customer sees nothing at all
+    # for the 30-60s the chain takes, which reads as a dead bot.
+    stop = asyncio.Event()
+    presence_health: list[bool] = []
+    feedback = [
+        asyncio.create_task(_keep_typing(channel, peer, stop, presence_health)),
+        asyncio.create_task(_acknowledge_if_slow(channel, peer, stop)),
+    ]
+    try:
+        async with async_session_factory() as session:
+            outcome = await _reply_and_deliver(
+                session, tenant_uuid, conversation_id, channel, peer
+            )
+    finally:
+        stop.set()
+        for task in feedback:
+            task.cancel()
+        await asyncio.gather(*feedback, return_exceptions=True)
+        # Logged once per flush rather than per attempt: the useful signal is
+        # "this channel never showed presence", and repeating it every four
+        # seconds would bury the reply outcome it sits next to.
+        if presence_health and not any(presence_health):
+            logger.warning(
+                "reply.presence_failed channel=%s peer=%s attempts=%d",
+                channel,
+                peer,
+                len(presence_health),
+            )
+
+    # The acknowledgement has already promised a reply, so failing silently now
+    # is worse than never having spoken. Say something instead.
+    if outcome.get("reply") in ("llm_failed", "error"):
+        await send_reply(channel, peer, settings.failure_text)
+        logger.info("reply.failure_notice_sent channel=%s peer=%s", channel, peer)
 
     return {
         "status": "ok",
