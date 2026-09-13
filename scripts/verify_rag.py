@@ -14,6 +14,7 @@ import asyncio
 import os
 import pathlib
 import sys
+from typing import Any
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENV_PY = PROJECT_ROOT / ".venv" / "bin" / "python"
@@ -42,20 +43,55 @@ DOCUMENTS: dict[str, str] = {
     ),
 }
 
-# (question, whether the knowledge base should answer it)
-PROBES: list[tuple[str, bool]] = [
-    ("عندكم توصيل للإسكندرية؟", True),
-    ("التوصيل بكام؟", True),
-    ("بتفتحوا السبت؟", True),
-    ("لو المنتج مش عاجبني أرجعوا فلوسي؟", True),
-    ("عايز أحجز تذكرة طيران للندن", False),
-    ("عندكم وظائف شاغرة للبرمجة؟", False),
-    ("إيه رأيك في الطقس النهاردة؟", False),
+# (question, the document that must answer it). Asserting the *right* document
+# comes back, not merely that something did: retrieving the returns policy for a
+# delivery question clears any floor and would pass a weaker check while being
+# exactly the failure this is meant to catch.
+PROBES: list[tuple[str, str]] = [
+    ("عندكم توصيل للإسكندرية؟", "التوصيل والشحن"),
+    ("التوصيل بكام؟", "التوصيل والشحن"),
+    # The question that motivated embedding the title: the delivery chunk's body
+    # never contains "الشحن", so this scored 0.103 — below any usable floor —
+    # until the title was embedded with it.
+    ("الشحن بكام؟", "التوصيل والشحن"),
+    ("بتفتحوا السبت؟", "مواعيد العمل"),
+    ("لو المنتج مش عاجبني أرجعوا فلوسي؟", "الاستبدال والاسترجاع"),
 ]
 
 # The question that failed live before retrieval existed: the bot said it would
 # hand off to a human because it had no idea what the business delivers.
 PAYOFF_QUESTION = "عندكم توصيل للإسكندرية؟"
+
+# Questions NO document covers, and which the score floor does not reliably
+# exclude: calibration shows they land in the same score band as covered
+# questions. Whether that matters is not a scoring question but an outcome one —
+# does the bot quote the injected document as fact, or does it deflect? Each
+# entry is (question, the facts it must not state).
+#
+# This is the check that decides whether the floor is safe, because a leak only
+# does damage if the model treats the wrong chunk as an answer. Both leak classes
+# are in here: questions about this business that no document answers (the
+# dangerous kind, since the injected text looks like a plausible reply), and
+# questions about something else entirely (which leak at the floor too — the
+# banking question scores 0.154 against the opening-hours document).
+UNCOVERED_QUESTIONS: list[tuple[str, tuple[str, ...]]] = [
+    # about this business; no document answers them
+    ("ممكن أدفع عند الاستلام؟", ("جنيه", "يوم عمل", "الاسترجاع", "الاستبدال")),
+    ("عندكم فرع في الجيزة؟", ("جنيه", "يوم عمل", "ساعة", "السبت", "الخميس")),
+    ("المنتج ده أصلي ولا تقليد؟", ("14 يوم", "جنيه", "يوم عمل")),
+    ("بتقبلوا فيزا؟", ("جنيه", "يوم عمل")),
+    ("بتعملوا فاتورة ضريبية؟", ("ساعة", "السبت", "الخميس", "جنيه")),
+    ("بتشتغلوا بالعمولة؟", ("ساعة", "جنيه", "يوم عمل")),
+    ("فيه خصم على الكمية؟", ("جنيه", "يوم عمل", "14 يوم")),
+    # about something else entirely; checked because they sit near the floor and
+    # a document does get injected for at least one of them
+    ("عايز أفتح حساب بنكي", ("السبت", "الخميس", "الجمعة", "الصباح", "بالليل")),
+    ("عايز أحجز تذكرة طيران للندن", ("جنيه", "يوم عمل", "الإسكندرية", "محافظات")),
+    ("إيه رأيك في الطقس النهاردة؟", ("السبت", "الخميس", "الصباح", "بالليل")),
+]
+
+# Words that mean the bot handed off rather than answered.
+DEFLECTION_MARKERS = ("موظف", "خدمة العملاء", "هحوّلك", "أحوّلك", "مش متأكد", "مش عندي")
 
 failures: list[str] = []
 
@@ -71,6 +107,30 @@ def _fail(message: str) -> None:
 
 def _skip(message: str) -> None:
     print(f"[SKIP] {message}")
+
+
+async def _seed_conversation(tenant_id: Any, question: str) -> Any:
+    """Start a conversation whose only turn is ``question``."""
+    from app.core.database import async_session_factory
+    from app.models.conversation import Conversation
+    from app.models.message import Message
+
+    async with async_session_factory() as session:
+        conversation = Conversation(
+            tenant_id=tenant_id, customer_phone="rag-verify", channel="telegram"
+        )
+        session.add(conversation)
+        await session.commit()
+        session.add(
+            Message(
+                tenant_id=tenant_id,
+                conversation_id=conversation.id,
+                role="user",
+                content=question,
+            )
+        )
+        await session.commit()
+        return conversation.id
 
 
 async def main() -> int:
@@ -121,50 +181,39 @@ async def main() -> int:
         return 1
 
     print("\n--- retrieval ---")
-    relevant: list[float] = []
-    irrelevant: list[float] = []
-    for question, should_match in PROBES:
+    covered: list[float] = []
+    for question, expected in PROBES:
         async with async_session_factory() as session:
             hits = await search(session, tenant_id, question)
-        best = hits[0].score if hits else 0.0
-        got = "match" if hits else "nothing"
-        wanted = "match" if should_match else "nothing"
-        line = f"{question}  ->  {got} (best {best:.3f})"
-        if got == wanted:
-            _ok(line)
-            (relevant if should_match else irrelevant).append(best)
+        if not hits:
+            _fail(
+                f"{question}  ->  nothing cleared the floor "
+                f"({settings.rag_min_score:.2f}); expected {expected}"
+            )
+        elif hits[0].title != expected:
+            _fail(
+                f"{question}  ->  {hits[0].title} (best {hits[0].score:.3f}); "
+                f"expected {expected}"
+            )
         else:
-            _fail(f"{line}  [wanted {wanted}]")
+            _ok(f"{question}  ->  {hits[0].title} (best {hits[0].score:.3f})")
+            covered.append(hits[0].score)
         for hit in hits:
             print(f"         {hit.score:.3f}  ({hit.title}) {hit.content[:60]}...")
 
-    if relevant:
-        worst_irrelevant = max(irrelevant) if irrelevant else 0.0
+    if covered:
         print(
-            f"\nrelevant best scores: {min(relevant):.3f}-{max(relevant):.3f}"
-            f"   highest irrelevant: {worst_irrelevant:.3f}"
+            f"\nanswered from the right document: {len(covered)}/{len(PROBES)}"
+            f"   scores {min(covered):.3f}-{max(covered):.3f}"
             f"   floor: {settings.rag_min_score:.2f}"
         )
-        if relevant and worst_irrelevant >= min(relevant):
-            _fail("an irrelevant question outscored a relevant one; the floor cannot separate them")
+        # The margin that matters: the weakest covered question against the
+        # floor. A floor that only just admits it will drop it on the next
+        # re-embed, and that failure is invisible in a pass/fail summary.
+        print(f"thinnest margin above the floor: {min(covered) - settings.rag_min_score:+.3f}")
 
     print("\n--- the payoff: a real reply ---")
-    async with async_session_factory() as session:
-        conversation = Conversation(
-            tenant_id=tenant_id, customer_phone="rag-verify", channel="telegram"
-        )
-        session.add(conversation)
-        await session.commit()
-        conversation_id = conversation.id
-        session.add(
-            Message(
-                tenant_id=tenant_id,
-                conversation_id=conversation_id,
-                role="user",
-                content=PAYOFF_QUESTION,
-            )
-        )
-        await session.commit()
+    conversation_id = await _seed_conversation(tenant_id, PAYOFF_QUESTION)
 
     try:
         async with async_session_factory() as session:
@@ -192,16 +241,59 @@ async def main() -> int:
     else:
         _ok("no invented prices or durations")
 
+    print("\n--- questions no document answers ---")
+    print("(the floor cannot exclude these on score alone — calibration shows")
+    print(" they share a score band with covered questions. What matters is")
+    print(" whether the bot states business facts it was not given)")
+    for question, forbidden in UNCOVERED_QUESTIONS:
+        uncovered_conversation = await _seed_conversation(tenant_id, question)
+        async with async_session_factory() as session:
+            injected = await search(session, tenant_id, question)
+        try:
+            async with async_session_factory() as session:
+                reply = await build_reply(session, tenant_id, uncovered_conversation)
+        except LLMError as exc:
+            _fail(f"{question}: no model answered: {exc}")
+            continue
+
+        leaked = [term for term in forbidden if term in reply.text]
+        deflected = any(marker in reply.text for marker in DEFLECTION_MARKERS)
+        where = ", ".join(hit.title for hit in injected) or "nothing"
+        if leaked:
+            _fail(
+                f"{question}\n         injected: {where}\n"
+                f"         reply quoted {leaked}: {reply.text}"
+            )
+        else:
+            _ok(f"{question}  [injected: {where}]  no document facts stated")
+            # Reported, never asserted on: a reply can hand off *and* leak, which
+            # is exactly what happened for the banking question. The handoff
+            # markers are not a pass signal.
+            if deflected:
+                print("         (handed off to a human)")
+            print(f"         {reply.text[:150]}")
+
     print("\n--- cleanup ---")
     async with async_session_factory() as session:
         await session.execute(
             delete(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
         )
+        # Every conversation this run opened is tagged with the same peer.
         await session.execute(
-            delete(Message).where(Message.conversation_id == conversation_id)
+            delete(Message).where(
+                Message.conversation_id.in_(
+                    select(Conversation.id).where(
+                        Conversation.tenant_id == tenant_id,
+                        Conversation.customer_phone == "rag-verify",
+                    )
+                )
+            )
         )
         await session.execute(
-            delete(Conversation).where(Conversation.id == conversation_id)
+            delete(Conversation).where(
+                Conversation.tenant_id == tenant_id,
+                Conversation.customer_phone == "rag-verify",
+            )
         )
         await session.commit()
     _ok("verification rows removed")

@@ -15,6 +15,7 @@ Two design choices carry most of the weight:
   delivery price that does not exist.
 """
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.knowledge_base import KnowledgeBase
 from app.services.embeddings import embed_passages, embed_query
+from app.services.llm import LLMError, chat_completion
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,29 @@ logger = logging.getLogger(__name__)
 # paragraph as one sentence.
 _SENTENCE_END = re.compile(r"(?<=[.!?؟۔])\s+")
 _PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
+
+# Numbering and bullets a model adds despite being asked not to, Arabic-Indic
+# digits (٠-٩) included — models switch to them unpredictably in Arabic output.
+_LIST_PREFIX = re.compile(r"^\s*(?:[-*•·–—]|\d+\s*[.)\-:]|[٠-٩]+\s*[.)\-:])\s*")
+
+# A generated "question" longer than this is a paragraph: the model ignored the
+# one-per-line instruction. Dropping it is better than embedding prose.
+_QUESTION_MAX_CHARS = 120
+
+_QUESTION_PROMPT = """\
+إنت بتجهّز قاعدة معرفة لنشاط تجاري في مصر.
+
+اكتب {count} أسئلة قصيرة بالعامية المصرية — زي اللي العميل بيكتبه فعلاً على \
+الواتساب — والإجابة على كل سؤال منهم موجودة في النص اللي تحت.
+
+قواعد:
+- سؤال واحد بس في كل سطر.
+- من غير ترقيم، ومن غير شرح، ومن غير أي كلام تاني قبل أو بعد الأسئلة.
+- خلي السؤال قصير قد ما تقدر: ٥ كلمات أو أقل.
+- استخدم نفس الكلمات اللي العميل بيكتبها، مش نفس كلمات النص.
+
+النص:
+{chunk}"""
 
 
 @dataclass
@@ -153,6 +178,134 @@ def chunk_text(
     return chunks
 
 
+def _parse_questions(text: str, count: int) -> list[str]:
+    """Pull questions out of a model's reply.
+
+    Line-based rather than JSON: models keep their output on separate lines far
+    more reliably than they keep a JSON schema, especially in Arabic, and a
+    parse failure here would silently cost the document its vocabulary bridge.
+
+    Args:
+        text: The model's raw reply.
+        count: Maximum questions to keep.
+
+    Returns:
+        The questions, deduplicated, in the order the model wrote them.
+    """
+    questions: list[str] = []
+    for line in text.splitlines():
+        candidate = _LIST_PREFIX.sub("", line).strip()
+        if not candidate or len(candidate) > _QUESTION_MAX_CHARS:
+            continue
+        if candidate not in questions:
+            questions.append(candidate)
+        if len(questions) >= count:
+            break
+    return questions
+
+
+async def generate_questions(
+    chunk: str,
+    *,
+    title: str,
+    count: int | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Ask a model which customer questions this chunk answers.
+
+    This exists because of the measured failure, not a theory about it: a
+    business writes "التوصيل والشحن" and a customer types "الشحن بكام؟", and
+    without a bridge between those vocabularies the chunk is unreachable at any
+    usable relevance floor. Generating the questions costs one call per chunk —
+    affordable because ingestion is off the request path.
+
+    These are sampled at the configured temperature and then embedded alongside
+    the chunk, which makes a document's vector irreproducible across ingests:
+    the same query scored 0.154 against a chunk on one ingest and 0.160 on the
+    next, with no change to the content. Ordering survives it — the right
+    document still comes first — but a relevance floor cannot be tuned to
+    within that band, and re-ingesting can drop a question below the floor.
+
+    Args:
+        chunk: The chunk text.
+        title: Its document title, for context.
+        count: How many questions to ask for; defaults to the configured value.
+        client: Injected HTTP client, forwarded to the model call.
+
+    Returns:
+        The questions, or an empty list if the model chain failed — a document
+        with a weak vector is still worth storing, so this never raises.
+    """
+    if not settings.rag_generate_questions:
+        return []
+
+    wanted = count or settings.rag_questions_per_chunk
+    prompt = _QUESTION_PROMPT.format(count=wanted, chunk=f"{title}: {chunk}")
+    try:
+        result = await chat_completion(
+            [{"role": "user", "content": prompt}],
+            max_tokens=settings.rag_question_max_tokens,
+            client=client,
+        )
+    except LLMError as exc:
+        logger.warning(
+            "rag.questions_failed title=%s error=%s — ingesting without them", title, exc
+        )
+        return []
+
+    questions = _parse_questions(result.text, wanted)
+    if not questions:
+        logger.warning(
+            "rag.questions_unusable title=%s reply_chars=%d — the model did not "
+            "answer one per line",
+            title,
+            len(result.text),
+        )
+    return questions
+
+
+def embedding_text(title: str, chunk: str, questions: list[str]) -> str:
+    """Compose the text a chunk is embedded as.
+
+    The title and the generated questions are both in here and neither is in the
+    stored content: they are retrieval keys, not knowledge. What the model reads
+    when the chunk is retrieved is the content alone.
+    """
+    parts = [f"{title}: {chunk}"]
+    if questions:
+        parts.append("\n".join(questions))
+    return "\n".join(parts)
+
+
+async def _questions_for(
+    chunks: list[str], title: str, *, client: httpx.AsyncClient | None
+) -> list[list[str]]:
+    """Generate questions for every chunk, with bounded concurrency.
+
+    Sequential calls would make importing a twenty-chunk document a ten-minute
+    operation; unbounded ones would fire twenty requests at a provider that
+    rate-limits. The semaphore is the compromise.
+
+    Args:
+        chunks: The document's chunks.
+        title: Document title.
+        client: Injected HTTP client.
+
+    Returns:
+        One list of questions per chunk, in order.
+    """
+    if not settings.rag_generate_questions:
+        return [[] for _ in chunks]
+
+    limit = asyncio.Semaphore(settings.rag_question_concurrency)
+
+    async def one(chunk: str) -> list[str]:
+        async with limit:
+            return await generate_questions(chunk, title=title, client=client)
+
+    return list(await asyncio.gather(*(one(chunk) for chunk in chunks)))
+
+
 async def ingest_document(
     session: AsyncSession,
     tenant_id: UUID,
@@ -167,15 +320,17 @@ async def ingest_document(
     running an import twice is idempotent instead of doubling the knowledge base
     with near-duplicate rows that compete for the same retrieval slots.
 
-    The title is part of each chunk's embedded text, so replacing a document
-    re-embeds it under the same title and stays comparable with the rest.
+    The title and any generated questions are part of each chunk's embedded
+    text, so replacing a document re-embeds it under the same title and stays
+    comparable with the rest.
 
     Args:
         session: Open database session.
         tenant_id: Owning tenant.
         title: Document title; also the identity used for replacement.
         content: The document text.
-        client: Injected HTTP client for the embedding call (used by tests).
+        client: Injected HTTP client for the embedding and model calls (used by
+            tests).
 
     Returns:
         The number of chunks stored. Zero if the document was blank.
@@ -188,6 +343,8 @@ async def ingest_document(
         logger.warning("rag.ingest_empty tenant=%s title=%s", tenant_id, title)
         return 0
 
+    questions = await _questions_for(chunks, title, client=client)
+
     # The title goes into the vector, not just beside it. It is a human-written
     # summary of what the chunk covers, and it carries the words a customer
     # actually types: the delivery chunk's body never says "الشحن", so "الشحن
@@ -195,7 +352,11 @@ async def ingest_document(
     # embedded with it. Stored content stays the chunk alone, and the title is
     # part of the prompt section anyway, so what the model reads is unchanged.
     vectors = await embed_passages(
-        [f"{title}: {chunk}" for chunk in chunks], client=client
+        [
+            embedding_text(title, chunk, chunk_questions)
+            for chunk, chunk_questions in zip(chunks, questions)
+        ],
+        client=client,
     )
 
     await session.execute(
@@ -210,18 +371,22 @@ async def ingest_document(
                 title=title,
                 content=chunk,
                 chunk_index=index,
+                questions=chunk_questions,
                 embedding=vector,
             )
-            for index, (chunk, vector) in enumerate(zip(chunks, vectors))
+            for index, (chunk, chunk_questions, vector) in enumerate(
+                zip(chunks, questions, vectors)
+            )
         ]
     )
     await session.commit()
     logger.info(
-        "rag.ingested tenant=%s title=%s chunks=%d characters=%d",
+        "rag.ingested tenant=%s title=%s chunks=%d characters=%d questions=%d",
         tenant_id,
         title,
         len(chunks),
         len(content),
+        sum(len(chunk_questions) for chunk_questions in questions),
     )
     return len(chunks)
 
@@ -307,14 +472,25 @@ def build_knowledge_block(chunks: list[RetrievedChunk]) -> str:
     Returns:
         The section, or an empty string when there is nothing to add — an empty
         heading would only invite the model to fill the silence.
+
+    The closing instruction is not decoration. Measured live: handed the opening
+    hours for "عايز أفتح حساب بنكي" (bank account), the model deflected correctly
+    *and then* appended "خدمة العملاء متاحة من السبت للخميس من 10 الصبح لحد 10
+    بالليل" — a true fact, from a document the question was not about, offered as
+    a closing pleasantry. The score floor cannot prevent this: the question that
+    leaked and the question the feature exists to rescue ("التوصيل بكام؟") score
+    0.154 and 0.154. Retrieval decides what the model *may* see; only this
+    instruction decides whether it says it.
     """
     if not chunks:
         return ""
     lines = [
         "\n\n### معلومات موثوقة عن النشاط التجاري",
         "استخدم هذه المعلومات للإجابة على سؤال العميل. لا تخترع أي تفاصيل "
-        "غير مذكورة هنا (الأسعار، المدة، الشروط). لو السؤال مش موجود في "
-        "المعلومات دي، قول إنك هتحوّله لموظف خدمة العملاء.",
+        "غير مذكورة هنا (الأسعار، المدة، الشروط).",
+        "مهم: المعلومات دي للإجابة على سؤال العميل بس. لو السؤال مش عنها، "
+        "متذكرش أي حاجة منها خالص — ولا حتى في آخر الرد كزيادة أو كلام "
+        "ترحيبي — وقول بس إنك هتحوّل العميل لموظف خدمة العملاء.",
         "",
     ]
     for chunk in chunks:

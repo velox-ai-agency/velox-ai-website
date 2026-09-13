@@ -51,8 +51,9 @@ PASSAGES: dict[str, str] = {
     ),
 }
 
-# (query, the document that should answer it, or None when nothing should)
-QUERIES: list[tuple[str, str | None]] = [
+# (question, the document that should answer it)
+RELEVANT: list[tuple[str, str]] = [
+    # delivery
     ("التوصيل بكام؟", "التوصيل والشحن"),
     ("الشحن بكام؟", "التوصيل والشحن"),
     ("بكام التوصيل", "التوصيل والشحن"),
@@ -60,18 +61,53 @@ QUERIES: list[tuple[str, str | None]] = [
     ("عندكم توصيل للإسكندرية؟", "التوصيل والشحن"),
     ("التوصيل لأسوان بكام؟", "التوصيل والشحن"),
     ("بتوصلوا لأسوان؟", "التوصيل والشحن"),
+    ("التوصيل بياخد كام يوم؟", "التوصيل والشحن"),
+    ("بتوصلوا للمحافظات كلها؟", "التوصيل والشحن"),
+    # hours
     ("بتفتحوا السبت؟", "مواعيد العمل"),
     ("مواعيدكم إيه؟", "مواعيد العمل"),
     ("بتقفلوا الساعة كام؟", "مواعيد العمل"),
+    ("بتشتغلوا الجمعة؟", "مواعيد العمل"),
+    ("من امتى لامتى فاتحين؟", "مواعيد العمل"),
+    # returns
     ("لو المنتج مش عاجبني أرجعوا فلوسي؟", "الاستبدال والاسترجاع"),
     ("ينفع أستبدل المنتج؟", "الاستبدال والاسترجاع"),
-    ("عايز أحجز تذكرة طيران للندن", None),
-    ("عندكم وظائف شاغرة للبرمجة؟", None),
-    ("إيه رأيك في الطقس النهاردة؟", None),
-    ("عايز أفتح حساب بنكي", None),
-    ("السلام عليكم", None),
-    ("ممكن حد يكلمني", None),
+    ("أقدر أرجّع المنتج بعد ما أستلمه؟", "الاستبدال والاسترجاع"),
+    ("الفلوس بترجع بعد قد إيه؟", "الاستبدال والاسترجاع"),
 ]
+
+# Questions about something else entirely. A leak here injects text that shares
+# no topic with the question, so there is nothing in it to mistake for an
+# answer. These are the easy negatives.
+OUT_OF_DOMAIN: list[str] = [
+    "عايز أحجز تذكرة طيران للندن",
+    "عندكم وظائف شاغرة للبرمجة؟",
+    "إيه رأيك في الطقس النهاردة؟",
+    "عايز أفتح حساب بنكي",
+    "السلام عليكم",
+    "ممكن حد يكلمني",
+    "إيه أفضل مكان أتعشى فيه؟",
+]
+
+# Questions about *this* business that no document covers. These are the ones
+# that decide the floor: a leak hands the model material that looks like an
+# answer to the question asked and is not one, which is how a bot ends up
+# quoting delivery terms in reply to a payment question.
+ADJACENT: list[str] = [
+    "بتقبلوا فيزا؟",
+    "فيه خصم على الكمية؟",
+    "بتعملوا فاتورة ضريبية؟",
+    "عندكم فرع في الجيزة؟",
+    "المنتج ده أصلي ولا تقليد؟",
+    "بتشتغلوا بالعمولة؟",
+    "ممكن أدفع عند الاستلام؟",
+]
+
+QUERIES: list[tuple[str, str | None]] = (
+    list(RELEVANT)
+    + [(question, None) for question in OUT_OF_DOMAIN]
+    + [(question, None) for question in ADJACENT]
+)
 
 
 def cosine(first: list[float], second: list[float]) -> float:
@@ -89,13 +125,16 @@ def cosine(first: list[float], second: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
-async def try_model(model: str, base_url: str, key: str) -> dict | None:
+async def try_model(
+    model: str, base_url: str, key: str, passage_texts: dict[str, str]
+) -> dict | None:
     """Embed the calibration set with one model and score its separation.
 
     Args:
         model: Model id to call.
         base_url: Provider base URL.
         key: Provider API key.
+        passage_texts: The exact text each passage is embedded as.
 
     Returns:
         The results, or None if the model is unusable for this account.
@@ -118,18 +157,16 @@ async def try_model(model: str, base_url: str, key: str) -> dict | None:
         return [item["embedding"] for item in data]
 
     try:
-        titles = list(PASSAGES)
-        passage_vectors = await embed([PASSAGES[t] for t in titles], "passage")
+        titles = list(passage_texts)
+        passage_vectors = await embed([passage_texts[t] for t in titles], "passage")
         query_vectors = await embed([q for q, _ in QUERIES], "query")
     except (RuntimeError, KeyError, ValueError) as exc:
         print(f"[SKIP] {model}: {exc}")
         return None
 
     dimensions = len(passage_vectors[0])
-    relevant: list[float] = []
-    irrelevant: list[float] = []
-    wrong_document = 0
     per_query: list[tuple[str, str, float, str | None]] = []
+    scores: dict[str, float] = {}
 
     for (query, expected), vector in zip(QUERIES, query_vectors):
         scored = sorted(
@@ -138,48 +175,85 @@ async def try_model(model: str, base_url: str, key: str) -> dict | None:
         )
         top_score, top_title = scored[0]
         per_query.append((query, top_title, top_score, expected))
-        if expected is None:
-            irrelevant.append(top_score)
-        else:
-            relevant.append(top_score)
-            if top_title != expected:
-                wrong_document += 1
+        scores[query] = top_score
 
     return {
         "model": model,
         "dimensions": dimensions,
-        "relevant": relevant,
-        "irrelevant": irrelevant,
-        "wrong_document": wrong_document,
+        "scores": scores,
+        "wrong_document": sum(
+            1 for query, title, _, expected in per_query if expected and title != expected
+        ),
         "per_query": per_query,
     }
 
 
-def report(result: dict) -> None:
-    """Print one model's per-query scores and its separation."""
-    print(f"\n=== {result['model']}  ({result['dimensions']} dims) ===")
-    for query, top_title, score, expected in result["per_query"]:
-        if expected is None:
-            mark = "ok " if True else ""
-            print(f"  {score:+.3f}  {mark} {query}   -> {top_title}")
-        else:
-            hit = "ok " if top_title == expected else "MISS"
-            print(f"  {score:+.3f}  {hit} {query}   -> {top_title}")
+def operating_points(scores: dict[str, float]) -> list[tuple[float, int, int, int]]:
+    """Every floor worth considering, and what it costs.
 
-    relevant, irrelevant = result["relevant"], result["irrelevant"]
-    lowest_relevant, highest_irrelevant = min(relevant), max(irrelevant)
-    print(f"  relevant   {lowest_relevant:+.3f} .. {max(relevant):+.3f}")
-    print(f"  irrelevant {min(irrelevant):+.3f} .. {highest_irrelevant:+.3f}")
-    print(f"  wrong document: {result['wrong_document']}/{len(relevant)}")
-    if highest_irrelevant < lowest_relevant:
-        floor = (highest_irrelevant + lowest_relevant) / 2
-        print(
-            f"  SEPARABLE: floor {floor:.3f} "
-            f"(margin {lowest_relevant - highest_irrelevant:+.3f})"
+    Args:
+        scores: Query text to its best-chunk score.
+
+    Returns:
+        ``(floor, relevant kept, adjacent leaks, out-of-domain leaks)`` for each
+        distinct score, so the trade is read off data rather than chosen.
+    """
+    relevant = [scores[q] for q, _ in RELEVANT]
+    adjacent = [scores[q] for q in ADJACENT]
+    out_of_domain = [scores[q] for q in OUT_OF_DOMAIN]
+
+    points = []
+    for floor in sorted({round(score, 3) for score in relevant + adjacent}):
+        points.append(
+            (
+                floor,
+                sum(1 for score in relevant if score >= floor),
+                sum(1 for score in adjacent if score >= floor),
+                sum(1 for score in out_of_domain if score >= floor),
+            )
         )
-    else:
-        overlap = highest_irrelevant - lowest_relevant
-        print(f"  NOT SEPARABLE: the classes overlap by {overlap:.3f}")
+    return points
+
+
+def report(result: dict) -> None:
+    """Print one model's per-query scores and what each floor would cost."""
+    scores = result["scores"]
+    print(f"\n=== {result['model']}  ({result['dimensions']} dims) ===")
+
+    for label, questions in (
+        ("relevant", [q for q, _ in RELEVANT]),
+        ("adjacent", ADJACENT),
+        ("out-of-domain", OUT_OF_DOMAIN),
+    ):
+        print(f"  {label}:")
+        for question in questions:
+            expected = dict(RELEVANT).get(question)
+            top_title = next(
+                title for query, title, _, _ in result["per_query"] if query == question
+            )
+            mark = ""
+            if expected is not None:
+                mark = "ok  " if top_title == expected else "MISS"
+            print(f"    {scores[question]:+.3f}  {mark}{question}  -> {top_title}")
+
+    relevant = [scores[q] for q, _ in RELEVANT]
+    adjacent = [scores[q] for q in ADJACENT]
+    out_of_domain = [scores[q] for q in OUT_OF_DOMAIN]
+    print(f"  relevant      {min(relevant):+.3f} .. {max(relevant):+.3f}")
+    print(f"  adjacent      {min(adjacent):+.3f} .. {max(adjacent):+.3f}")
+    print(f"  out-of-domain {min(out_of_domain):+.3f} .. {max(out_of_domain):+.3f}")
+    print(f"  worst-case document choice: {result['wrong_document']}/{len(relevant)} wrong")
+
+    best = max(adjacent)
+    print("  floor -> relevant kept | adjacent leaked | out-of-domain leaked")
+    for floor, kept, adjacent_leaks, domain_leaks in operating_points(scores):
+        marker = "  <- clean" if adjacent_leaks == 0 else ""
+        print(
+            f"    {floor:.3f} -> {kept:2d}/{len(relevant)}"
+            f" | {adjacent_leaks}/{len(adjacent)}"
+            f" | {domain_leaks}/{len(out_of_domain)}{marker}"
+        )
+    print(f"  (highest adjacent score is {best:+.3f}; a floor must clear it to be clean)")
 
 
 async def main() -> int:
@@ -188,17 +262,37 @@ async def main() -> int:
     parser.add_argument(
         "--discover", action="store_true", help="Test every embedding model in the catalogue"
     )
+    parser.add_argument(
+        "--questions",
+        action="store_true",
+        help="Embed generated customer questions alongside each passage, the way "
+        "ingestion does when RAG_GENERATE_QUESTIONS is on (uses the model chain)",
+    )
     args = parser.parse_args()
 
     import httpx
 
     from app.core.config import settings
+    from app.services.rag import embedding_text
 
     base_url = settings.nvidia_base_url
     key = settings.nvidia_api_key
     if not key:
         print("NVIDIA_API_KEY is not set; nothing can be measured")
         return 1
+
+    # The baseline is what ingestion does today: title and body, no questions.
+    passage_texts = {title: f"{title}: {body}" for title, body in PASSAGES.items()}
+
+    if args.questions:
+        from app.services.rag import generate_questions
+
+        print("generating questions per passage (live model calls)...")
+        for title, body in PASSAGES.items():
+            questions = await generate_questions(body, title=title)
+            print(f"  {title}: {questions}")
+            passage_texts[title] = embedding_text(title, body, questions)
+        print()
 
     if args.model:
         candidates = args.model
@@ -219,7 +313,7 @@ async def main() -> int:
 
     results = []
     for model in candidates:
-        result = await try_model(model, base_url, key)
+        result = await try_model(model, base_url, key, passage_texts)
         if result is not None:
             report(result)
             results.append(result)
@@ -229,21 +323,29 @@ async def main() -> int:
         return 1
 
     print("\n=== summary ===")
-    for result in sorted(
-        results,
-        key=lambda r: (
-            max(r["irrelevant"]) >= min(r["relevant"]),  # separable models first
-            r["wrong_document"],
-            -min(r["relevant"]),
-        ),
-    ):
-        separable = max(result["irrelevant"]) < min(result["relevant"])
+    for result in results:
+        scores = result["scores"]
+        adjacent = [scores[q] for q in ADJACENT]
+        clean = [
+            point
+            for point in operating_points(scores)
+            if point[2] == 0  # no adjacent leak
+        ]
+        best_clean = max(clean, key=lambda point: point[1]) if clean else None
         print(
-            f"{'SEPARABLE  ' if separable else 'overlapping'} "
             f"{result['model']:<45} {result['dimensions']:>5} dims  "
-            f"rel>={min(result['relevant']):+.3f}  irr<={max(result['irrelevant']):+.3f}  "
+            f"relevant>={min(scores[q] for q, _ in RELEVANT):+.3f}  "
+            f"adjacent<={max(adjacent):+.3f}  "
             f"misses={result['wrong_document']}"
         )
+        if best_clean is None:
+            print("    no floor avoids an adjacent leak")
+        else:
+            floor, kept, _, _ = best_clean
+            print(
+                f"    cleanest floor {floor:.3f}: keeps {kept}/{len(RELEVANT)} relevant, "
+                f"leaks nothing adjacent"
+            )
     return 0
 
 

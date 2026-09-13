@@ -27,10 +27,13 @@ from app.models.knowledge_base import KnowledgeBase
 from app.models.message import Message
 from app.models.tenant import Tenant
 from app.services.embeddings import EmbeddingError, embed_texts
-from app.services.llm import CompletionResult
+from app.services.llm import CompletionResult, LLMError
 from app.services.rag import (
+    embedding_text,
+    _parse_questions,
     build_knowledge_block,
     chunk_text,
+    generate_questions,
     ingest_document,
     search,
 )
@@ -352,6 +355,168 @@ class TestEmbedTexts:
             await client.aclose()
 
 
+class TestParseQuestions:
+    """Reading a model's reply, which never follows the format exactly."""
+
+    def test_plain_lines_are_kept_in_order(self) -> None:
+        """The happy path: one question per line, as asked."""
+        reply = "الشحن بكام؟\nبتوصلوا لأسوان؟\nالاسترجاع بياخد كام يوم؟"
+
+        assert _parse_questions(reply, 4) == [
+            "الشحن بكام؟",
+            "بتوصلوا لأسوان؟",
+            "الاسترجاع بياخد كام يوم؟",
+        ]
+
+    def test_numbering_and_bullets_are_stripped(self) -> None:
+        """Models number their output whatever the prompt says."""
+        reply = "1. الشحن بكام؟\n- بتوصلوا لأسوان؟\n* الاسترجاع بياخد كام يوم؟\n• التوصيل بكام؟"
+
+        assert _parse_questions(reply, 4) == [
+            "الشحن بكام؟",
+            "بتوصلوا لأسوان؟",
+            "الاسترجاع بياخد كام يوم؟",
+            "التوصيل بكام؟",
+        ]
+
+    def test_arabic_indic_numbering_is_stripped(self) -> None:
+        """Arabic output switches to ٠-٩ digits unpredictably."""
+        assert _parse_questions("١. الشحن بكام؟\n٢) التوصيل بكام؟", 4) == [
+            "الشحن بكام؟",
+            "التوصيل بكام؟",
+        ]
+
+    def test_a_paragraph_is_not_a_question(self) -> None:
+        """A model that ignores 'one per line' produces prose, not questions.
+
+        Embedding a wall of Arabic as if it were a customer question would blur
+        the chunk's vector instead of sharpening it, so over-long lines are
+        dropped rather than stored.
+        """
+        reply = "الشحن بكام؟\n" + "ده شرح طويل جداً " * 20 + "\nالتوصيل بكام؟"
+
+        assert _parse_questions(reply, 4) == ["الشحن بكام؟", "التوصيل بكام؟"]
+
+    def test_duplicates_collapse(self) -> None:
+        """A repeated question would double its weight in the vector."""
+        assert _parse_questions("الشحن بكام؟\nالشحن بكام؟\nالتوصيل بكام؟", 4) == [
+            "الشحن بكام؟",
+            "التوصيل بكام؟",
+        ]
+
+    def test_the_count_is_respected(self) -> None:
+        """The prompt asks for N; keep N."""
+        reply = "\n".join(f"سؤال رقم {n}؟" for n in range(10))
+
+        assert len(_parse_questions(reply, 3)) == 3
+
+    def test_blank_lines_and_preamble_are_dropped(self) -> None:
+        """A polite Arabic preamble is not a question."""
+        assert _parse_questions("\n\nالشحن بكام؟\n\n", 4) == ["الشحن بكام؟"]
+
+
+class RecordingQuestionModel:
+    """A stand-in for the model that writes the ingest questions."""
+
+    default_reply = "الشحن بكام؟\nالتوصيل بكام؟"
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._monkeypatch = monkeypatch
+
+    def install(self, text: str | None = None) -> None:
+        """Answer with ``text`` (or the default) and record every prompt."""
+        reply = self.default_reply if text is None else text
+
+        async def _reply(
+            messages: list[dict[str, str]], **kwargs: Any
+        ) -> CompletionResult:
+            self.calls.append({"messages": messages, **kwargs})
+            return CompletionResult(text=reply, model="test/model", completion_tokens=12)
+
+        self._monkeypatch.setattr("app.services.rag.chat_completion", _reply)
+
+
+@pytest.fixture
+def question_model(monkeypatch: pytest.MonkeyPatch) -> RecordingQuestionModel:
+    """Install a recording model in place of the question generator's call."""
+    return RecordingQuestionModel(monkeypatch)
+
+
+class TestGenerateQuestions:
+    """Asking a model what customers would type."""
+
+    async def test_the_chunk_and_the_count_reach_the_prompt(
+        self, question_model: RecordingQuestionModel
+    ) -> None:
+        """The model has to see the text it is writing questions about."""
+        question_model.install()
+
+        questions = await generate_questions(DELIVERY_DOC, title="التوصيل والشحن")
+
+        prompt = question_model.calls[0]["messages"][0]["content"]
+        assert DELIVERY_DOC in prompt
+        assert "التوصيل والشحن" in prompt
+        assert str(settings.rag_questions_per_chunk) in prompt
+        assert questions == ["الشحن بكام؟", "التوصيل بكام؟"]
+
+    async def test_a_dead_model_chain_does_not_lose_the_document(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Questions sharpen retrieval; they are not worth failing an import over."""
+
+        async def _boom(
+            messages: list[dict[str, str]], **kwargs: Any
+        ) -> CompletionResult:
+            raise LLMError("all models failed", [])
+
+        monkeypatch.setattr("app.services.rag.chat_completion", _boom)
+
+        assert await generate_questions(DELIVERY_DOC, title="التوصيل") == []
+
+    async def test_a_reply_with_no_usable_line_yields_nothing(
+        self, question_model: RecordingQuestionModel
+    ) -> None:
+        """A model that answers with prose is not a reason to store prose."""
+        question_model.install(text="طبعاً! دي أسئلة ممكن العميل يسألها: " + "كلام " * 40)
+
+        assert await generate_questions(DELIVERY_DOC, title="التوصيل") == []
+
+    async def test_the_kill_switch_skips_the_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Disabled means no call at all, not a call whose result is discarded."""
+        monkeypatch.setattr(settings, "rag_generate_questions", False)
+
+        async def _explode(
+            messages: list[dict[str, str]], **kwargs: Any
+        ) -> CompletionResult:
+            raise AssertionError("question generation is disabled")
+
+        monkeypatch.setattr("app.services.rag.chat_completion", _explode)
+
+        assert await generate_questions(DELIVERY_DOC, title="التوصيل") == []
+
+
+class TestEmbeddingText:
+    """What actually goes into the vector."""
+
+    def test_title_and_questions_are_embedded_with_the_chunk(self) -> None:
+        """Both are retrieval keys: the title is the business's words, the
+        questions are the customer's."""
+        text = embedding_text("التوصيل والشحن", DELIVERY_DOC, ["الشحن بكام؟"])
+
+        assert DELIVERY_DOC in text
+        assert "التوصيل والشحن" in text
+        assert "الشحن بكام؟" in text
+
+    def test_no_questions_leaves_no_dangling_separator(self) -> None:
+        """A chunk whose questions failed to generate embeds as it did before."""
+        assert embedding_text("مواعيد العمل", HOURS_DOC, []) == (
+            f"مواعيد العمل: {HOURS_DOC}"
+        )
+
+
 class TestIngestDocument:
     """Storing tenant knowledge."""
 
@@ -420,6 +585,77 @@ class TestIngestDocument:
     async def test_blank_document_stores_nothing(self, tenant_id: UUID) -> None:
         """An empty import is a no-op, not an empty chunk."""
         assert await ingest(tenant_id, "فاضي", "   \n  ") == 0
+
+    async def test_generated_questions_are_stored_with_their_chunk(
+        self, tenant_id: UUID
+    ) -> None:
+        """The questions are kept so re-embedding need not pay to make them again."""
+        await ingest(tenant_id, "التوصيل والشحن", DELIVERY_DOC)
+
+        async with async_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
+                )
+            ).scalar_one()
+
+        assert row.questions == ["سؤال عن التوصيل والشحن", "استفسار بخصوص التوصيل والشحن"]
+        assert row.content == DELIVERY_DOC, "the questions are not part of the content"
+
+    async def test_each_chunk_is_asked_about_separately(
+        self, tenant_id: UUID, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A question about one chunk must not be attached to another."""
+        asked: list[str] = []
+
+        async def _per_chunk(chunk: str, *, title: str, **kwargs: Any) -> list[str]:
+            asked.append(chunk)
+            return [f"سؤال {len(asked)}؟"]
+
+        monkeypatch.setattr("app.services.rag.generate_questions", _per_chunk)
+        long_document = "\n\n".join(f"فقرة رقم {n} " + "كلام " * 60 for n in range(5))
+
+        await ingest(tenant_id, "التوصيل", long_document)
+
+        async with async_session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(KnowledgeBase)
+                        .where(KnowledgeBase.tenant_id == tenant_id)
+                        .order_by(KnowledgeBase.chunk_index)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        assert len(asked) == len(rows) > 1
+        assert [row.questions for row in rows] == [
+            [f"سؤال {n + 1}؟"] for n in range(len(rows))
+        ]
+        assert [row.content for row in rows] == asked
+
+    async def test_a_questions_outage_still_ingests_the_document(
+        self, tenant_id: UUID, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Losing the vocabulary bridge degrades retrieval; losing the document
+        would mean the bot never heard of the business at all."""
+        async def _down(chunk: str, *, title: str, **kwargs: Any) -> list[str]:
+            return []
+
+        monkeypatch.setattr("app.services.rag.generate_questions", _down)
+
+        assert await ingest(tenant_id, "التوصيل", DELIVERY_DOC) == 1
+
+        async with async_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
+                )
+            ).scalar_one()
+        assert row.questions == []
+        assert row.embedding is not None
 
     async def test_a_failed_embedding_keeps_the_existing_document(
         self, tenant_id: UUID, monkeypatch: pytest.MonkeyPatch

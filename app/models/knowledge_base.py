@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import HALFVEC
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import JSON, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,6 +37,14 @@ class KnowledgeBase(Base):
     chunk_index: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default="0",
         comment="Position of this chunk within its source document, from 0",
+    )
+    questions: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, server_default="[]",
+        comment="Customer-phrased questions this chunk answers, generated at "
+        "ingest time. They exist to shape the embedding: a business writes "
+        "'التوصيل والشحن' and a customer types 'الشحن بكام؟', and the two only "
+        "meet if something bridges the vocabulary. Stored so that re-embedding "
+        "after a model change does not require paying to generate them again.",
     )
     embedding: Mapped[list[float] | None] = mapped_column(
         HALFVEC(settings.embedding_dimension), nullable=True,

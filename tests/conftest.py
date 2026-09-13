@@ -153,16 +153,20 @@ def fake_vector(*, axis: int = 0) -> list[float]:
 
 
 @pytest.fixture(autouse=True)
-def stub_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep embedding calls off the network.
+def stub_rag_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep embedding and question-generation calls off the network.
 
     Autouse for the same reason as ``stub_llm``: retrieval runs inside the reply
     path, so any test that generates a reply would otherwise reach a live
-    provider. Patched in ``app.services.rag`` because that is where they are
-    looked up — not where they are defined.
+    provider, and ingestion would reach one to generate questions. Patched in
+    ``app.services.rag`` because that is where they are looked up — not where
+    they are defined.
 
-    Retrieval tests override these with vectors of their own choosing; every
-    other test gets a fixed vector, which matches nothing stored.
+    Retrieval tests override the query embedding with vectors of their own
+    choosing. The generated questions are deliberately fake: what a real model
+    would produce for a chunk cannot be known here, and the vector-level effect
+    of adding them is measured live by ``scripts/calibrate_retrieval.py``
+    rather than asserted against a stub.
     """
 
     async def _fake_query(text: str, **kwargs: Any) -> list[float]:
@@ -171,8 +175,12 @@ def stub_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _fake_passages(texts: list[str], **kwargs: Any) -> list[list[float]]:
         return [fake_vector() for _ in texts]
 
+    async def _fake_questions(chunk: str, *, title: str, **kwargs: Any) -> list[str]:
+        return [f"سؤال عن {title}", f"استفسار بخصوص {title}"]
+
     monkeypatch.setattr("app.services.rag.embed_query", _fake_query)
     monkeypatch.setattr("app.services.rag.embed_passages", _fake_passages)
+    monkeypatch.setattr("app.services.rag.generate_questions", _fake_questions)
 
 
 async def seed_conversation(tenant_id: UUID, *turns: tuple[str, str]) -> UUID:

@@ -159,26 +159,63 @@ class Settings(BaseSettings):
     rag_top_k: int = Field(default=5, description="Max knowledge chunks to retrieve")
     rag_min_score: float = Field(
         default=0.14,
-        description="Minimum cosine similarity for a chunk to be used; below it "
-        "no knowledge is injected at all. Measured, not guessed: "
-        "scripts/calibrate_retrieval.py scores a labelled Egyptian-Arabic query "
-        "set against the live embedding model. Relevant questions score "
-        "0.100-0.465 and irrelevant ones ('عايز أحجز تذكرة طيران للندن') reach "
-        "0.128, so the classes OVERLAP — no floor separates them cleanly with "
-        "either embedding model this account can reach. 0.14 sits in the widest "
-        "gap available: it excludes every irrelevant query in the set and keeps "
-        "11 of the 12 relevant ones. The two errors are not symmetric, which is "
-        "why the floor is placed high rather than at the midpoint: set too high "
-        "the bot says it will transfer the customer, which is safe; set too low "
-        "it is handed loosely-related text to quote as fact, which is not. "
-        "Re-run the calibration on real traffic before trusting the margin — it "
-        "is three documents, one language, eighteen queries.",
+        description="Minimum cosine similarity for a chunk to be injected; below "
+        "it nothing is injected at all. Measured, not guessed: "
+        "scripts/calibrate_retrieval.py scores 32 labelled Egyptian-Arabic "
+        "queries (18 the knowledge base answers, 7 about the business that no "
+        "document covers, 7 off-topic) against the live embedding model. With "
+        "questions enabled: answerable 0.127-0.512, on-topic-but-uncovered "
+        "0.073-0.261, off-topic 0.035-0.154. The classes OVERLAP and no floor "
+        "separates them — 'التوصيل بكام؟', which the feature exists to answer, "
+        "and 'عايز أفتح حساب بنكي', which no document covers, both score around "
+        "0.15, inside the run-to-run band noted below. "
+        "The floor that would exclude every uncovered question keeps 8 of 18 "
+        "answerable ones, which is a product regression rather than a safety "
+        "win, so this value sits near the bottom of the answerable band and "
+        "takes the recall. "
+        "The safety property is therefore NOT this number. It is the closed-book "
+        "instruction in rag.build_knowledge_block, and it is checked by outcome "
+        "in scripts/verify_rag.py: for a question no document answers, the bot "
+        "must not state document facts. That check exists because the bot did "
+        "exactly this — handed the opening hours for a bank-account question, it "
+        "deflected and then quoted the hours as a closing line. "
+        "Two caveats before trusting the margin. Generated questions are sampled "
+        "at LLM_TEMPERATURE and embedded with their chunk, so a document's "
+        "vector shifts ~0.02 between ingests and this value cannot be tuned to "
+        "within that band. And it is three documents, one language, one dialect: "
+        "re-run both scripts on real tenant knowledge before relying on it.",
     )
     rag_chunk_chars: int = Field(
         default=900, description="Target characters per knowledge chunk"
     )
     rag_chunk_overlap: int = Field(
         default=150, description="Characters of overlap between adjacent chunks"
+    )
+    rag_generate_questions: bool = Field(
+        default=True,
+        description="Ask a model, at ingest time, which customer questions each "
+        "chunk answers, and embed those alongside it. This is the fix for the "
+        "measured retrieval failure: a business writes 'التوصيل والشحن' and a "
+        "customer types 'الشحن بكام؟', and nothing matches until something "
+        "bridges the vocabulary. Costs one model call per chunk — paid at "
+        "ingestion, which is off the request path, never at query time.",
+    )
+    rag_questions_per_chunk: int = Field(
+        default=4,
+        description="Questions to generate per chunk. More widens the vocabulary "
+        "covered but dilutes the chunk's own text in the vector.",
+    )
+    rag_question_concurrency: int = Field(
+        default=4,
+        description="Chunks to generate questions for in parallel. Sequential "
+        "makes a twenty-chunk import a ten-minute operation; unbounded fires "
+        "twenty requests at once at a provider that rate-limits.",
+    )
+    rag_question_max_tokens: int = Field(
+        default=600,
+        description="Token budget for question generation. Generous for the same "
+        "reason as LLM_MAX_TOKENS — a reasoning model spends this budget on its "
+        "trace before writing anything.",
     )
 
     # Server
