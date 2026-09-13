@@ -35,6 +35,15 @@ class Message(Base):
         comment="Message sender role: user, assistant, or system"
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    media_type: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Where an inbound user turn came from: 'voice' when any part of "
+        "the burst was spoken, NULL for plain text. Assistant turns are always "
+        "NULL. Recorded rather than inferred because the transcript in content "
+        "is indistinguishable from something the customer typed, and 'how many "
+        "customers speak rather than type' is not answerable after the fact.",
+    )
     tokens_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.now(), nullable=False

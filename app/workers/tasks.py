@@ -21,8 +21,14 @@ from app.services.conversations import get_or_create_conversation
 from app.services.debounce import drain_buffer
 from app.services.llm import LLMError
 from app.services.replies import build_reply, persist_assistant_message
+from app.services.transcription import transcribe
 
 logger = logging.getLogger(__name__)
+
+# Media the worker can turn into text. Telegram reports a voice note as "voice"
+# and an uploaded audio file as "audio"; Evolution reports "voice". An image has
+# no path here at all — see the no-content guard in ``flush_session``.
+_TRANSCRIBABLE = frozenset({"voice", "audio"})
 
 
 async def _keep_typing(
@@ -128,6 +134,96 @@ async def _reply_and_deliver(
     return {"reply": "sent" if delivered else "send_failed", "model": result.model}
 
 
+async def _transcribe_voices(
+    messages: list[dict[str, Any]], *, channel: str, peer: str
+) -> dict[int, str]:
+    """Transcribe every voice note in a burst, in parallel.
+
+    Args:
+        messages: The drained burst, in arrival order.
+        channel: Messaging channel, for logging.
+        peer: Channel-side user, for logging.
+
+    Returns:
+        Transcripts keyed by position in ``messages``. A note that failed to
+        transcribe is absent rather than empty, so the caller can tell "this
+        could not be read" apart from "the customer said nothing".
+    """
+    positions = [
+        index
+        for index, message in enumerate(messages)
+        if message.get("media_type") in _TRANSCRIBABLE
+    ]
+    if not positions:
+        return {}
+
+    # In parallel: each note is two network round-trips, a burst can carry
+    # several, and this is squarely on the path the customer is waiting on.
+    outcomes = await asyncio.gather(
+        *(transcribe(messages[index]) for index in positions),
+        return_exceptions=True,
+    )
+
+    transcripts: dict[int, str] = {}
+    for index, outcome in zip(positions, outcomes):
+        if isinstance(outcome, BaseException):
+            if not isinstance(outcome, Exception):
+                # CancelledError: the worker is shutting down. Swallowing it
+                # would keep a cancelled job alive.
+                raise outcome
+            # One unreadable note must not cost the customer the rest of the
+            # burst, so this is logged and dropped rather than propagated.
+            logger.warning(
+                "flush.transcribe_failed channel=%s peer=%s message=%s error=%s",
+                channel,
+                peer,
+                messages[index].get("message_id"),
+                outcome,
+            )
+            continue
+        transcripts[index] = outcome
+    return transcripts
+
+
+async def _combine_burst(
+    messages: list[dict[str, Any]], *, channel: str, peer: str
+) -> tuple[str, str | None]:
+    """Flatten a burst into the single user turn the model will answer.
+
+    Fragments are joined in arrival order so the model sees the customer's
+    actual train of thought, not a set of disconnected lines — and a voice note
+    takes its place in that order rather than being appended at the end.
+
+    Args:
+        messages: The drained burst, in arrival order.
+        channel: Messaging channel, for logging.
+        peer: Channel-side user, for logging.
+
+    Returns:
+        ``(text, media_type)``. Text is empty when the burst held nothing the
+        model can answer. ``media_type`` is ``"voice"`` when any part of the
+        turn was spoken, and is set even when the transcription failed — the
+        turn still originated in a voice note, and the caller uses it to tell a
+        failed transcription apart from media it has no path for at all.
+    """
+    transcripts = await _transcribe_voices(messages, channel=channel, peer=peer)
+
+    parts: list[str] = []
+    media_type: str | None = None
+    for index, message in enumerate(messages):
+        if message.get("media_type") in _TRANSCRIBABLE:
+            media_type = "voice"
+            spoken = transcripts.get(index)
+            if spoken:
+                parts.append(spoken)
+            continue
+        text = message.get("text") or ""
+        if text:
+            parts.append(text)
+
+    return "\n".join(parts).strip(), media_type
+
+
 async def flush_session(
     ctx: dict[str, Any],
     tenant_id: str,
@@ -150,37 +246,15 @@ async def flush_session(
         logger.info("flush.empty tenant=%s channel=%s peer=%s", tenant_id, channel, peer)
         return {"status": "empty", "bundled": 0}
 
-    # Fragments are joined in arrival order so the model sees the user's actual
-    # train of thought, not a set of disconnected lines.
-    combined = "\n".join(m.get("text", "") for m in messages if m.get("text")).strip()
     tenant_uuid = UUID(tenant_id)
 
-    async with async_session_factory() as session:
-        conversation = await get_or_create_conversation(session, tenant_uuid, channel, peer)
-        session.add(
-            Message(
-                tenant_id=tenant_uuid,
-                conversation_id=conversation.id,
-                role="user",
-                content=combined,
-            )
-        )
-        await session.commit()
-        conversation_id = conversation.id
-
-    logger.info(
-        "flush.persisted tenant=%s channel=%s peer=%s bundled=%d conversation=%s",
-        tenant_id,
-        channel,
-        peer,
-        len(messages),
-        conversation_id,
-    )
-
-    # The model call is the slow part, so it runs against a fresh session rather
-    # than holding one open across a multi-second network round-trip. Customer
-    # feedback runs alongside it: without it the customer sees nothing at all
-    # for the 30-60s the chain takes, which reads as a dead bot.
+    # Customer feedback starts here rather than after the user turn is
+    # persisted, because fetching and transcribing a voice note is seconds of
+    # work — silence the customer would otherwise spend watching nothing. It
+    # also makes the acknowledgement timer measure what the customer actually
+    # experiences, from "message received" to "reply delivered", instead of only
+    # the model call at the far end of it. Without it the customer's 30-60s wait
+    # becomes 35-65s with no additional signal.
     stop = asyncio.Event()
     presence_health: list[bool] = []
     feedback = [
@@ -188,6 +262,64 @@ async def flush_session(
         asyncio.create_task(_acknowledge_if_slow(channel, peer, stop)),
     ]
     try:
+        combined, media_type = await _combine_burst(messages, channel=channel, peer=peer)
+
+        # Nothing here the model could answer. A voice note that failed to
+        # transcribe and an image both land in this branch. Persisting the empty
+        # turn instead — which is what happened before — asks the model to reply
+        # to nothing and spends the whole chain doing it, while the customer
+        # waits for an answer to a question nobody asked.
+        if not combined:
+            # "voice" means the burst did carry speech and it could not be read;
+            # None means it carried only something with no text path. Telling
+            # someone who sent a picture that their voice note was inaudible
+            # would be a lie about what happened.
+            await send_reply(
+                channel,
+                peer,
+                settings.voice_failed_text
+                if media_type == "voice"
+                else settings.unsupported_media_text,
+            )
+            logger.info(
+                "flush.no_content tenant=%s channel=%s peer=%s bundled=%d media=%s",
+                tenant_id,
+                channel,
+                peer,
+                len(messages),
+                media_type,
+            )
+            return {"status": "no_content", "bundled": len(messages)}
+
+        async with async_session_factory() as session:
+            conversation = await get_or_create_conversation(
+                session, tenant_uuid, channel, peer
+            )
+            session.add(
+                Message(
+                    tenant_id=tenant_uuid,
+                    conversation_id=conversation.id,
+                    role="user",
+                    content=combined,
+                    media_type=media_type,
+                )
+            )
+            await session.commit()
+            conversation_id = conversation.id
+
+        logger.info(
+            "flush.persisted tenant=%s channel=%s peer=%s bundled=%d media=%s "
+            "conversation=%s",
+            tenant_id,
+            channel,
+            peer,
+            len(messages),
+            media_type,
+            conversation_id,
+        )
+
+        # The model call is the slow part, so it runs against a fresh session
+        # rather than holding one open across a multi-second network round-trip.
         async with async_session_factory() as session:
             outcome = await _reply_and_deliver(
                 session, tenant_uuid, conversation_id, channel, peer

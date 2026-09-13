@@ -112,6 +112,16 @@ def provider_registry() -> dict[str, Provider]:
             base_url=settings.nvidia_base_url,
             api_key=settings.nvidia_api_key,
         ),
+        # Registered mainly so the transcription client can resolve Groq's base
+        # URL and key the same way embeddings resolves its provider, rather than
+        # reading the settings directly. Groq serves an OpenAI-compatible API,
+        # so a "groq:<model>" entry in the chat chain also works — incidental,
+        # and no worse than any other unverified id.
+        "groq": Provider(
+            name="groq",
+            base_url=settings.groq_base_url,
+            api_key=settings.groq_api_key,
+        ),
     }
 
 

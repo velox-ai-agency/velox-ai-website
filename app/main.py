@@ -34,6 +34,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         None, for the duration of the application's life.
     """
     logger.info("app.startup")
+    # An unset webhook secret is not an error the application can act on, but it
+    # is a security posture, and the only moment it is cheap to notice is here.
+    # Said once at startup rather than per request: on the request path it would
+    # be one warning per customer message.
+    if not settings.evolution_webhook_secret:
+        logger.warning(
+            "app.evolution_webhook_unauthenticated — EVOLUTION_WEBHOOK_SECRET is "
+            "unset, so POST /webhook/evolution accepts messages from anyone who "
+            "knows the URL"
+        )
     try:
         yield
     finally:

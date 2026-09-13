@@ -24,16 +24,21 @@ from app.models.tenant import Tenant
 from app.services.debounce import buffer_message
 from app.services.llm import CompletionResult, LLMError, chat_completion
 from app.services.replies import build_reply, persist_assistant_message
+from app.services.transcription import TranscriptionError
 from app.workers.tasks import flush_session
 from tests.conftest import (
     FAKE_MODEL,
     FAKE_REPLY,
+    FAKE_TRANSCRIPT,
     TEST_CHANNEL,
     TEST_PEER,
+    buffered_voice,
     evolution_message,
+    evolution_voice_message,
     run_worker_once,
     seed_conversation,
     telegram_update,
+    telegram_voice_update,
 )
 
 DEBOUNCE_WAIT = 3.0
@@ -459,3 +464,182 @@ class TestPerceivedLatency:
 
         assert result["reply"] == "sent"
         assert any("reply.presence_failed" in record.message for record in caplog.records)
+
+
+class TestVoiceNotes:
+    """A customer who speaks must get an answer, not silence.
+
+    Voice notes are a large share of WhatsApp traffic in Egypt. Before this, a
+    voice-only burst was combined with ``if m.get("text")``, which filtered the
+    whole message out — so the worker persisted an empty user turn and spent the
+    full 30-60s chain asking the model to reply to nothing.
+    """
+
+    @staticmethod
+    async def _only_user_turn(tenant_id) -> Message:
+        """The single user turn persisted for this tenant."""
+        async with async_session_factory() as session:
+            return (
+                await session.execute(
+                    select(Message).where(
+                        Message.tenant_id == tenant_id, Message.role == "user"
+                    )
+                )
+            ).scalar_one()
+
+    async def test_a_telegram_voice_note_reaches_the_model_as_a_turn(
+        self, client, tenant_id, stub_llm
+    ) -> None:
+        """The whole path: webhook, buffer, flush, transcript, reply."""
+        await client.post("/webhook/telegram", json=telegram_voice_update())
+        await asyncio.sleep(DEBOUNCE_WAIT)
+        await run_worker_once()
+
+        user = await self._only_user_turn(tenant_id)
+        assert user.content == FAKE_TRANSCRIPT
+        assert user.media_type == "voice"
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, FAKE_REPLY)]
+
+    async def test_a_whatsapp_voice_note_is_fetched_through_evolution(
+        self, client, tenant_id, stub_llm, stub_transcription
+    ) -> None:
+        """Evolution reports voice notes as ``audioMessage``, not ``voice``."""
+        await client.post("/webhook/evolution", json=evolution_voice_message())
+        await asyncio.sleep(DEBOUNCE_WAIT)
+        await run_worker_once()
+
+        user = await self._only_user_turn(tenant_id)
+        assert user.content == FAKE_TRANSCRIPT
+        assert stub_transcription.calls[0]["channel"] == "evolution"
+
+    async def test_text_and_voice_join_in_arrival_order(
+        self, tenant_id, stub_llm
+    ) -> None:
+        """The transcript takes its place in the burst, not the end of it."""
+        await buffer_message(
+            str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": "السلام عليكم"}
+        )
+        await buffer_message(
+            str(tenant_id), TEST_CHANNEL, TEST_PEER, buffered_voice()
+        )
+
+        result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["status"] == "ok"
+        user = await self._only_user_turn(tenant_id)
+        assert user.content == f"السلام عليكم\n{FAKE_TRANSCRIPT}"
+        # The turn was part spoken, so it is recorded as one — the transcript in
+        # ``content`` is otherwise indistinguishable from something typed.
+        assert user.media_type == "voice"
+
+    async def test_a_typed_message_never_reaches_the_transcriber(
+        self, tenant_id, stub_llm, stub_transcription
+    ) -> None:
+        """Every voice note costs two fetches and a model call. Text costs none."""
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+
+        await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert stub_transcription.calls == []
+        user = await self._only_user_turn(tenant_id)
+        assert user.media_type is None
+
+    async def test_a_failed_transcription_asks_the_customer_to_type(
+        self, tenant_id, stub_llm, stub_transcription
+    ) -> None:
+        """Nothing usable in the burst: say so rather than answer nothing."""
+        stub_transcription.error = TranscriptionError("groq transcription HTTP 500")
+        await buffer_message(
+            str(tenant_id), TEST_CHANNEL, TEST_PEER, buffered_voice()
+        )
+
+        result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["status"] == "no_content"
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, settings.voice_failed_text)]
+
+        async with async_session_factory() as session:
+            stored = (
+                (
+                    await session.execute(
+                        select(Message.content).where(Message.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert stored == [], "an empty turn must not be persisted"
+
+    async def test_a_failed_voice_note_does_not_cost_the_typed_text(
+        self, tenant_id, stub_llm, stub_transcription
+    ) -> None:
+        """One unreadable note in a burst must not discard the rest of it."""
+        stub_transcription.error = TranscriptionError("groq transcription HTTP 500")
+        await buffer_message(str(tenant_id), TEST_CHANNEL, TEST_PEER, {"text": USER_TEXT})
+        await buffer_message(
+            str(tenant_id), TEST_CHANNEL, TEST_PEER, buffered_voice()
+        )
+
+        result = await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert result["status"] == "ok"
+        assert stub_llm == [(TEST_CHANNEL, TEST_PEER, FAKE_REPLY)]
+        user = await self._only_user_turn(tenant_id)
+        assert user.content == USER_TEXT
+
+    async def test_an_image_alone_is_not_described_as_a_voice_note(
+        self, tenant_id, stub_llm, stub_transcription
+    ) -> None:
+        """The notice has to describe what happened.
+
+        Nothing reads images, so a picture lands in the same empty-burst guard
+        as a failed transcript — but telling the customer their voice note was
+        inaudible when they sent a photo is a lie about the one thing they know
+        for certain.
+        """
+        peer = f"{TEST_PEER}@s.whatsapp.net"
+        await buffer_message(
+            str(tenant_id),
+            "evolution",
+            peer,
+            {
+                "channel": "evolution",
+                "peer": peer,
+                "text": "",
+                "media_type": "image",
+                "raw": {"data": {"key": {"remoteJid": peer, "id": "IMG1"}}},
+            },
+        )
+
+        result = await flush_session({}, str(tenant_id), "evolution", peer)
+
+        assert result["status"] == "no_content"
+        assert stub_llm == [("evolution", peer, settings.unsupported_media_text)]
+        assert stub_transcription.calls == []
+
+    async def test_typing_is_signalled_before_transcription_starts(
+        self, tenant_id, stub_llm, presence_calls, monkeypatch
+    ) -> None:
+        """Fetching a voice note is on the customer's clock, so it is covered.
+
+        It is two network round-trips before the model is even called, and that
+        time lands on top of the 30-60s chain — silence the customer would
+        otherwise spend watching nothing, which is the exact problem the
+        feedback exists to solve.
+        """
+        seen_at_entry: list[bool] = []
+
+        async def _recording(message: dict[str, Any], **kwargs: Any) -> str:
+            seen_at_entry.append(bool(presence_calls))
+            return FAKE_TRANSCRIPT
+
+        monkeypatch.setattr("app.workers.tasks.transcribe", _recording)
+        await buffer_message(
+            str(tenant_id), TEST_CHANNEL, TEST_PEER, buffered_voice()
+        )
+
+        await flush_session({}, str(tenant_id), TEST_CHANNEL, TEST_PEER)
+
+        assert seen_at_entry == [True], (
+            "transcription started before the customer was shown any activity"
+        )

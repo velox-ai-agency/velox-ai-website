@@ -74,6 +74,11 @@ TEST_CHANNEL = "telegram"
 FAKE_REPLY = "أهلاً بيك! تحت أمرك في أي وقت."
 FAKE_MODEL = "test/fake-model"
 
+# What the stubbed transcriber "hears". A question rather than a pleasantry, so
+# a test asserting the transcript reached the model as the user's turn is
+# asserting on something that only a transcript could have put there.
+FAKE_TRANSCRIPT = "عايز أعرف مواعيد العمل"
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _refuse_to_run_against_live_data() -> None:
@@ -175,10 +180,15 @@ def no_ambient_webhook_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     buffered" rather than as an auth error, which is a confusing place to end
     up. Pinning it here keeps the pipeline tests testing the pipeline.
 
-    The secret itself stays under test: ``test_webhooks.py`` sets its own value
-    and asserts both the accepted and the rejected header.
+    Both channels are pinned, for the same reason. Evolution's secret is the
+    more likely of the two to be set locally, since its webhook has no
+    authentication of its own and setting it is the documented deployment step.
+
+    The secrets themselves stay under test: ``test_webhooks.py`` sets its own
+    values and asserts both the accepted and the rejected header.
     """
     monkeypatch.setattr(settings, "telegram_webhook_secret", "")
+    monkeypatch.setattr(settings, "evolution_webhook_secret", "")
 
 
 async def run_worker_once() -> None:
@@ -290,6 +300,54 @@ def stub_rag_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.services.rag.generate_questions", _fake_questions)
 
 
+class TranscriptionStub:
+    """Configurable stand-in for ``app.services.transcription.transcribe``.
+
+    Attributes:
+        transcript: What the next voice note "says".
+        error: When set, transcription raises it instead of returning a
+            transcript.
+        calls: Every buffered message handed to the stub, in call order. A
+            text-only burst leaving this empty is the assertion that nothing
+            reaches the provider for a customer who typed.
+    """
+
+    def __init__(self) -> None:
+        self.transcript = FAKE_TRANSCRIPT
+        self.error: Exception | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(
+        self, message: dict[str, Any], **kwargs: Any
+    ) -> str:
+        self.calls.append(message)
+        if self.error is not None:
+            raise self.error
+        return self.transcript
+
+
+@pytest.fixture(autouse=True)
+def stub_transcription(monkeypatch: pytest.MonkeyPatch) -> TranscriptionStub:
+    """Keep voice-note transcription off the network.
+
+    Autouse for the same reason as ``stub_llm``: transcription runs inside the
+    flush path, so any test that sends a voice note would otherwise fetch media
+    from Telegram or Evolution and post it to Groq for real. Patched in
+    ``app.workers.tasks`` because that is where it is looked up, not where it is
+    defined.
+
+    Only the worker's reference is replaced. ``tests/test_transcription.py``
+    exercises the real function against a mock transport, which is the only way
+    to test the request it builds.
+
+    Returns:
+        The stub, which tests reconfigure or inspect.
+    """
+    stub = TranscriptionStub()
+    monkeypatch.setattr("app.workers.tasks.transcribe", stub)
+    return stub
+
+
 async def seed_conversation(tenant_id: UUID, *turns: tuple[str, str]) -> UUID:
     """Create a test conversation and append each ``(role, content)`` turn.
 
@@ -350,4 +408,97 @@ def evolution_message(text: str, from_me: bool = False, peer: str = TEST_PEER) -
             "message": {"conversation": text},
             "messageType": "conversation",
         },
+    }
+
+
+def telegram_voice_update(
+    update_id: int = 70,
+    peer: str = TEST_PEER,
+    file_id: str = "VOICE-FILE-ID",
+    mime_type: str = "audio/ogg",
+) -> dict[str, Any]:
+    """Build a Telegram update payload for an inbound voice note.
+
+    Carries no ``text`` key at all, exactly as Telegram sends it — that absence
+    is what reduced a voice note to an empty turn before transcription existed.
+    """
+    return {
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id,
+            "chat": {"id": int(peer), "type": "private"},
+            "from": {"id": int(peer), "first_name": "Tester"},
+            "voice": {
+                "file_id": file_id,
+                "file_unique_id": "AQAD-voice-unique",
+                "duration": 4,
+                "mime_type": mime_type,
+                "file_size": 12345,
+            },
+        },
+    }
+
+
+def evolution_voice_message(
+    message_id: str = "VOICE123", peer: str = TEST_PEER
+) -> dict[str, Any]:
+    """Build an Evolution API payload for an inbound WhatsApp voice note."""
+    return {
+        "event": "messages.upsert",
+        "instance": "velox_instance",
+        "data": {
+            "key": {
+                "remoteJid": f"{peer}@s.whatsapp.net",
+                "fromMe": False,
+                "id": message_id,
+            },
+            "pushName": "Tester",
+            "message": {
+                "audioMessage": {
+                    "url": "https://mmg.whatsapp.net/d/fake.enc",
+                    "mimetype": "audio/ogg; codecs=opus",
+                    "fileLength": "12345",
+                    "seconds": 4,
+                    "ptt": True,
+                }
+            },
+            "messageType": "audioMessage",
+        },
+    }
+
+
+def buffered_voice(
+    channel: str = TEST_CHANNEL, peer: str = TEST_PEER
+) -> dict[str, Any]:
+    """A voice message as the webhook would have buffered it.
+
+    Built from the same payload builders the webhook tests post, so the ``raw``
+    block the transcriber reads is shaped exactly as production shapes it. A
+    hand-written stub here would let the two drift apart with nothing to catch
+    it, since the transcriber's own tests stub the payload anyway.
+
+    Args:
+        channel: ``telegram`` or ``evolution``.
+        peer: Channel-side user id.
+
+    Returns:
+        The buffered message dict, ready for ``buffer_message``.
+    """
+    if channel == "telegram":
+        raw: dict[str, Any] = telegram_voice_update(peer=peer)["message"]
+        message_id = str(raw["message_id"])
+    else:
+        raw = evolution_voice_message(peer=peer)
+        # Evolution addresses the customer by JID, and that is what the webhook
+        # buffers as the peer — not the bare number.
+        peer = raw["data"]["key"]["remoteJid"]
+        message_id = raw["data"]["key"]["id"]
+
+    return {
+        "channel": channel,
+        "peer": peer,
+        "text": "",
+        "message_id": message_id,
+        "media_type": "voice",
+        "raw": raw,
     }

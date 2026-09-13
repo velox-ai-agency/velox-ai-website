@@ -8,6 +8,7 @@ request path except a cached tenant lookup.
 """
 
 import logging
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -25,6 +26,26 @@ from app.services.tenants import resolve_tenant_id
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhook", tags=["webhooks"])
+
+
+def _secret_ok(provided: str | None, expected: str) -> bool:
+    """Check a webhook secret without leaking it through comparison timing.
+
+    Args:
+        provided: The header value, or None when the header is absent.
+        expected: The configured secret.
+
+    Returns:
+        True when the two match.
+    """
+    # Compared as bytes rather than str: compare_digest rejects non-ASCII str,
+    # so a secret containing an Arabic character or an emoji would raise here —
+    # inside the route's deliberately broad except, where it would drop every
+    # message and report only "webhook failed". Encoding first removes the
+    # failure mode instead of documenting it.
+    return provided is not None and secrets.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    )
 
 
 def _extract_telegram_text(update: TelegramUpdate) -> InboundMessage | None:
@@ -143,11 +164,12 @@ async def telegram_webhook(request: Request) -> Response:
         Always HTTP 200 — see the module docstring.
     """
     try:
-        if settings.telegram_webhook_secret:
-            header = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
-            if header != settings.telegram_webhook_secret:
-                logger.warning("webhook.telegram.bad_secret")
-                return Response(status_code=200)
+        if settings.telegram_webhook_secret and not _secret_ok(
+            request.headers.get("X-Telegram-Bot-Api-Secret-Token"),
+            settings.telegram_webhook_secret,
+        ):
+            logger.warning("webhook.telegram.bad_secret")
+            return Response(status_code=200)
 
         raw: dict[str, Any] = await request.json()
         update = TelegramUpdate.model_validate(raw)
@@ -170,6 +192,16 @@ async def evolution_webhook(request: Request) -> Response:
         Always HTTP 200 — see the module docstring.
     """
     try:
+        # Evolution has no webhook authentication of its own — the secret is a
+        # custom header we ask it to send. Without it the endpoint is open, and
+        # a forged messages.upsert arrives looking exactly like a customer's.
+        if settings.evolution_webhook_secret and not _secret_ok(
+            request.headers.get("X-Webhook-Secret"),
+            settings.evolution_webhook_secret,
+        ):
+            logger.warning("webhook.evolution.bad_secret")
+            return Response(status_code=200)
+
         raw: dict[str, Any] = await request.json()
         payload = EvolutionWebhook.model_validate(raw)
         message = _extract_evolution_text(payload)

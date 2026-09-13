@@ -19,6 +19,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID
 
 import httpx
@@ -176,6 +177,83 @@ def chunk_text(
     if current:
         chunks.append(current)
     return chunks
+
+
+# The tenant-supplied knowledge files an import reads. Deliberately narrow:
+# anything else in the folder is a note to a human, not knowledge to embed.
+DOCUMENT_SUFFIXES = (".md", ".txt")
+
+# ``KnowledgeBase.title`` is String(255); a heading longer than this would be
+# rejected by the database on insert.
+_TITLE_MAX_CHARS = 255
+
+# A leading markdown H1, which is how a knowledge file names its topic.
+_H1 = re.compile(r"^\s*#\s+(?P<title>[^#\n].*?)\s*$")
+
+
+def document_title(path: Path, text: str) -> str:
+    """Decide what a knowledge file is called.
+
+    The title is not a label — ``ingest_document`` embeds it into every chunk's
+    vector, and it is what makes a customer's wording reach the right passage.
+    The knowledge chunk for delivery never contains the word "الشحن", so
+    "الشحن بكام؟" scored it 0.103 — below any usable floor — until the title
+    carried the word. An Arabic heading written by the business reproduces that,
+    where the filename ``delivery.md`` would embed an English word no customer
+    types.
+
+    The trade-off is that the title is also how ``ingest_document`` identifies
+    what to replace, so renaming a heading orphans the previous chunks instead of
+    replacing them. ``scripts/ingest.py --prune`` reports and removes them.
+
+    Args:
+        path: The file the text came from, used for the fallback title.
+        text: The file's contents.
+
+    Returns:
+        The first H1 heading if the file opens with one, otherwise the filename
+        stem. Truncated to fit the column either way.
+    """
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = _H1.match(line)
+        # Only the first non-blank line can name the document, so this decides.
+        # A heading of nothing but punctuation ("# ---") is a divider rather
+        # than a name: it would embed as noise and make a useless replacement
+        # key, so it falls back to the filename like any other unhelpful opener.
+        if match and any(char.isalnum() for char in match.group("title")):
+            return match.group("title").strip()[:_TITLE_MAX_CHARS]
+        break
+    return path.stem[:_TITLE_MAX_CHARS]
+
+
+def discover_documents(paths: list[Path]) -> list[Path]:
+    """Expand the given files and directories into the documents to import.
+
+    Ordered so that two runs over the same folder ingest in the same sequence,
+    which keeps the printed report and the log comparable.
+
+    Args:
+        paths: Files or directories. A directory is searched one level deep and
+            filtered to ``.md``/``.txt``; a file named explicitly is taken as
+            given, whatever its extension. Missing paths are skipped silently —
+            the caller reports the ones it was given.
+
+    Returns:
+        The files to import, sorted by path.
+    """
+    found: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            found.extend(
+                child
+                for child in path.iterdir()
+                if child.is_file() and child.suffix.lower() in DOCUMENT_SUFFIXES
+            )
+        elif path.is_file():
+            found.append(path)
+    return sorted(set(found), key=lambda p: str(p))
 
 
 def _parse_questions(text: str, count: int) -> list[str]:

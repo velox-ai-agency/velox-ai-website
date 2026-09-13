@@ -79,9 +79,57 @@ class Settings(BaseSettings):
 
     # Groq
     groq_api_key: str = Field(default="", description="Groq API key for Whisper STT")
+    groq_base_url: str = Field(
+        default="https://api.groq.com/openai/v1",
+        description="Groq API base URL. Groq serves an OpenAI-compatible API, so "
+        "it is registered as a provider alongside OpenRouter and NVIDIA rather "
+        "than being special-cased by the transcription client."
+    )
     groq_whisper_model: str = Field(
         default="whisper-large-v3",
         description="Groq Whisper model"
+    )
+
+    # Speech to text. Voice notes are a large share of WhatsApp traffic in Egypt,
+    # and before this existed they reached the worker as an empty turn — see
+    # app.services.transcription.
+    stt_enabled: bool = Field(
+        default=True, description="Transcribe inbound voice notes"
+    )
+    stt_language: str = Field(
+        default="ar",
+        description="Language forced for transcription. Whisper auto-detects, "
+        "but a short Egyptian-Arabic clip gives it little to work with and it "
+        "occasionally lands on the wrong language entirely; naming the language "
+        "is both more accurate and faster than detection.",
+    )
+    stt_timeout_seconds: float = Field(
+        default=30.0,
+        description="Timeout for fetching and transcribing one voice note. "
+        "Deliberately separate from and far shorter than LLM_TIMEOUT_SECONDS: a "
+        "provider that has stopped responding must not consume the budget the "
+        "reply itself needs.",
+    )
+    stt_max_audio_bytes: int = Field(
+        default=20_000_000,
+        description="Largest voice note to send for transcription. Groq caps "
+        "uploads, so this refuses an oversized file with a named error rather "
+        "than spending the round-trip to earn a 413.",
+    )
+    voice_failed_text: str = Field(
+        default="معلش، مقدرتش أسمع الرسالة الصوتية. ممكن تكتبلي طلبك؟",
+        description="Sent when a voice note could not be transcribed and the "
+        "customer's burst carries nothing else usable. States no business fact, "
+        "since it is sent without consulting the knowledge base.",
+    )
+    unsupported_media_text: str = Field(
+        default="معلش، مقدرتش أقرا الرسالة دي. ممكن تكتبلي طلبك؟",
+        description="Sent when a burst carries only media the worker has no path "
+        "for — today that is an image, which Evolution delivers and nothing "
+        "reads. Separate from VOICE_FAILED_TEXT because that one says the voice "
+        "note could not be heard, and saying that to someone who sent a picture "
+        "would be a lie about what happened. States no business fact, for the "
+        "same reason as the acknowledgement.",
     )
 
     # Telegram
@@ -101,6 +149,16 @@ class Settings(BaseSettings):
     evolution_instance_name: str = Field(
         default="velox_instance",
         description="Evolution API instance name"
+    )
+    evolution_webhook_secret: str = Field(
+        default="",
+        description="Shared secret Evolution must send in the X-Webhook-Secret "
+        "header. Telegram authenticates its webhook itself; Evolution does not, "
+        "so without this the endpoint accepts forged inbound messages from "
+        "anyone who learns the URL — and the payload names the sender, so a "
+        "forger picks which customer the bot replies to. Configure it in "
+        "Evolution's webhook.headers. Empty disables the check, which the "
+        "application logs a warning about at startup."
     )
 
     # Meta

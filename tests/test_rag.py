@@ -14,6 +14,7 @@ Three layers, each covering a different way RAG fails quietly:
 
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -33,6 +34,8 @@ from app.services.rag import (
     _parse_questions,
     build_knowledge_block,
     chunk_text,
+    discover_documents,
+    document_title,
     generate_questions,
     ingest_document,
     search,
@@ -186,6 +189,120 @@ class TestChunkText:
 
         for word in ("الفقرة", "نص", "تجريبي"):
             assert word in " ".join(chunks)
+
+
+class TestDocumentTitle:
+    """What a knowledge file is called, which decides what it can be found by.
+
+    The title is embedded into every chunk, so it is not cosmetic: the delivery
+    chunk's body never says "الشحن", and "الشحن بكام؟" only reached it once the
+    title carried the word. Getting this wrong makes a document unreachable.
+    """
+
+    def test_an_arabic_heading_becomes_the_title(self) -> None:
+        """The customer's own vocabulary, written by the business."""
+        text = "# التوصيل والشحن\n\nالتوصيل متاح لجميع محافظات مصر."
+        assert document_title(Path("delivery.md"), text) == "التوصيل والشحن"
+
+    def test_the_heading_may_be_indented_and_trailing_spaced(self) -> None:
+        """Markdown tolerates both, so the parser has to as well."""
+        assert document_title(Path("x.md"), "   #   مواعيد العمل   \n…") == "مواعيد العمل"
+
+    def test_leading_blank_lines_do_not_hide_the_heading(self) -> None:
+        """A file that opens with a newline still has a title."""
+        assert document_title(Path("x.md"), "\n\n# الاسترجاع\n…") == "الاسترجاع"
+
+    def test_a_file_without_a_heading_falls_back_to_its_name(self) -> None:
+        """Better a plain title than none: the stem still identifies the file."""
+        assert document_title(Path("returns.md"), "لا يوجد عنوان") == "returns"
+
+    def test_a_heading_of_punctuation_is_not_a_title(self) -> None:
+        """'# ---' is a divider, not a name, and would embed as noise."""
+        assert document_title(Path("notes.md"), "# ---\nمحتوى") == "notes"
+
+    def test_a_second_level_heading_is_not_the_title(self) -> None:
+        """Only the H1 names the document; a lone '##' would be a section."""
+        assert document_title(Path("hours.md"), "## تفاصيل\nمحتوى") == "hours"
+
+    def test_a_body_line_is_never_mistaken_for_a_heading(self) -> None:
+        """The first line decides; text further down is body, not a title."""
+        assert document_title(Path("prices.md"), "الأسعار كالتالي\n# ملاحظة") == "prices"
+
+    def test_an_over_long_heading_is_truncated_to_fit_the_column(self) -> None:
+        """KnowledgeBase.title is String(255); a longer one fails on insert."""
+        title = document_title(Path("x.md"), f"# {'ع' * 400}")
+        assert len(title) == 255
+
+    def test_a_blank_file_still_yields_a_title(self) -> None:
+        """Never empty: an empty title would be unusable as a replacement key."""
+        assert document_title(Path("empty.md"), "") == "empty"
+        assert document_title(Path("empty.md"), "   \n\n") == "empty"
+
+
+class TestDiscoverDocuments:
+    """Which files an import picks up, and in what order."""
+
+    def test_a_directory_yields_its_markdown_and_text_files(self, tmp_path: Path) -> None:
+        """The two formats a business would actually write in."""
+        (tmp_path / "delivery.md").write_text("أ", encoding="utf-8")
+        (tmp_path / "hours.txt").write_text("ب", encoding="utf-8")
+
+        found = discover_documents([tmp_path])
+
+        assert [p.name for p in found] == ["delivery.md", "hours.txt"]
+
+    def test_other_extensions_are_ignored(self, tmp_path: Path) -> None:
+        """A stray .pdf or .docx would be read as binary and embedded as noise."""
+        (tmp_path / "delivery.md").write_text("أ", encoding="utf-8")
+        (tmp_path / "menu.pdf").write_text("x", encoding="utf-8")
+        (tmp_path / "notes.bak").write_text("x", encoding="utf-8")
+
+        assert [p.name for p in discover_documents([tmp_path])] == ["delivery.md"]
+
+    def test_the_order_is_stable_across_runs(self, tmp_path: Path) -> None:
+        """Two imports of one folder must report and store in the same sequence."""
+        for name in ("c.md", "a.md", "b.md"):
+            (tmp_path / name).write_text("أ", encoding="utf-8")
+
+        assert [p.name for p in discover_documents([tmp_path])] == [
+            "a.md",
+            "b.md",
+            "c.md",
+        ]
+
+    def test_an_explicit_file_is_taken_whatever_its_extension(self, tmp_path: Path) -> None:
+        """Naming a file is an instruction; only directories are filtered."""
+        odd = tmp_path / "policies.markdown"
+        odd.write_text("أ", encoding="utf-8")
+
+        assert discover_documents([odd]) == [odd]
+
+    def test_directories_are_not_searched_recursively(self, tmp_path: Path) -> None:
+        """One level only, so a nested archive folder cannot be imported by accident."""
+        (tmp_path / "delivery.md").write_text("أ", encoding="utf-8")
+        nested = tmp_path / "archive"
+        nested.mkdir()
+        (nested / "old.md").write_text("ب", encoding="utf-8")
+
+        assert [p.name for p in discover_documents([tmp_path])] == ["delivery.md"]
+
+    def test_a_missing_path_is_skipped_rather_than_raising(self, tmp_path: Path) -> None:
+        """A typo in one argument must not abandon the documents that do exist."""
+        real = tmp_path / "delivery.md"
+        real.write_text("أ", encoding="utf-8")
+
+        assert discover_documents([tmp_path / "nope", real]) == [real]
+
+    def test_the_same_file_twice_is_returned_once(self, tmp_path: Path) -> None:
+        """A repeated argument must not import — and re-embed — the same file twice."""
+        real = tmp_path / "delivery.md"
+        real.write_text("أ", encoding="utf-8")
+
+        assert discover_documents([real, real]) == [real]
+
+    def test_nothing_found_is_an_empty_list(self, tmp_path: Path) -> None:
+        """The caller reports this; it is not an error to raise here."""
+        assert discover_documents([tmp_path]) == []
 
 
 class TestBuildKnowledgeBlock:

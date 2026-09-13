@@ -84,6 +84,43 @@ async def get_default_tenant_id(session: AsyncSession) -> UUID | None:
     return result.scalar_one_or_none()
 
 
+async def get_or_create_tenant(
+    session: AsyncSession,
+    slug: str,
+    *,
+    name: str | None = None,
+    dialect: str = "egyptian",
+    plan: str = "free",
+) -> Tenant:
+    """Fetch a tenant by slug, creating it if it does not exist.
+
+    Separate from ``get_or_create_default_tenant`` so tooling that must not touch
+    live data can own a tenant of its own — ``scripts/verify_rag.py`` ingests
+    fabricated documents and deletes them again, and giving it the default tenant
+    would mean it deletes real knowledge.
+
+    Args:
+        session: Open database session.
+        slug: Unique tenant slug.
+        name: Display name; defaults to the slug itself.
+        dialect: Arabic dialect used for this tenant's replies.
+        plan: Subscription tier.
+
+    Returns:
+        The tenant, persisted.
+    """
+    result = await session.execute(select(Tenant).where(Tenant.slug == slug))
+    tenant = result.scalar_one_or_none()
+    if tenant is not None:
+        return tenant
+
+    tenant = Tenant(name=name or slug, slug=slug, dialect=dialect, plan=plan)
+    session.add(tenant)
+    await session.flush()
+    logger.info("tenant.created slug=%s id=%s", tenant.slug, tenant.id)
+    return tenant
+
+
 async def get_or_create_default_tenant(session: AsyncSession) -> Tenant:
     """Fetch the default tenant, creating it on first run.
 
@@ -93,20 +130,6 @@ async def get_or_create_default_tenant(session: AsyncSession) -> Tenant:
     Returns:
         The default tenant, persisted.
     """
-    result = await session.execute(
-        select(Tenant).where(Tenant.slug == settings.default_tenant_slug)
+    return await get_or_create_tenant(
+        session, settings.default_tenant_slug, name="Default Workspace"
     )
-    tenant = result.scalar_one_or_none()
-    if tenant is not None:
-        return tenant
-
-    tenant = Tenant(
-        name="Default Workspace",
-        slug=settings.default_tenant_slug,
-        dialect="egyptian",
-        plan="free",
-    )
-    session.add(tenant)
-    await session.flush()
-    logger.info("tenant.created slug=%s id=%s", tenant.slug, tenant.id)
-    return tenant

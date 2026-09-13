@@ -7,6 +7,14 @@ then puts the payoff question through the real reply path.
 
 This calls paid providers, so it is a script rather than a test.
 
+It runs as its **own** tenant (``VERIFY_TENANT_SLUG``), never the one the bot
+answers from, and deletes that tenant's knowledge base before and after. Real
+business knowledge now lives in the default tenant via ``scripts/ingest.py``, and
+the documents here are invented — a stray run pointed at production would both
+erase what the business told the bot and leave fabricated prices behind for real
+customers to be quoted. Both are prevented: the tenant is fixed, cleanup is in a
+``finally``, and the default slug is refused outright.
+
     .venv/bin/python scripts/verify_rag.py
 """
 
@@ -117,6 +125,12 @@ UNCOVERED_QUESTIONS: list[tuple[str, tuple[str, ...]]] = [
 # Words that mean the bot handed off rather than answered.
 DEFLECTION_MARKERS = ("موظف", "خدمة العملاء", "هحوّلك", "أحوّلك", "مش متأكد", "مش عندي")
 
+# The tenant this script owns. It ingests fabricated documents and deletes the
+# whole knowledge base for whichever tenant it runs as, so it must never be the
+# tenant the bot answers from — that is where real business knowledge lives now
+# that scripts/ingest.py can put it there.
+VERIFY_TENANT_SLUG = "rag-verify"
+
 failures: list[str] = []
 
 
@@ -157,26 +171,97 @@ async def _seed_conversation(tenant_id: Any, question: str) -> Any:
         return conversation.id
 
 
-async def main() -> int:
+async def _purge(tenant_id: Any) -> None:
+    """Remove every row this script created, whatever happened during the run.
+
+    Called from a ``finally``, so it also runs on Ctrl-C, an unhandled crash, or
+    a model outage. That matters more than it looks: the documents this script
+    installs are **fabricated** — invented delivery prices and an invented
+    returns window — and the script runs against a real database. Left behind by
+    an interrupted run, they would be retrieved for real customers and the bot
+    would quote prices the business never set.
+    """
     from sqlalchemy import delete, select
 
-    from app.core.config import settings
-    from app.core.database import async_session_factory, init_db
+    from app.core.database import async_session_factory
     from app.models.conversation import Conversation
     from app.models.knowledge_base import KnowledgeBase
     from app.models.message import Message
-    from app.services.llm import LLMError
-    from app.services.rag import ingest_document, search
-    from app.services.replies import build_reply
-    from app.services.tenants import get_or_create_default_tenant
+
+    async with async_session_factory() as session:
+        await session.execute(
+            delete(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
+        )
+        # Every conversation this run opened is tagged with the same peer.
+        await session.execute(
+            delete(Message).where(
+                Message.conversation_id.in_(
+                    select(Conversation.id).where(
+                        Conversation.tenant_id == tenant_id,
+                        Conversation.customer_phone == "rag-verify",
+                    )
+                )
+            )
+        )
+        await session.execute(
+            delete(Conversation).where(
+                Conversation.tenant_id == tenant_id,
+                Conversation.customer_phone == "rag-verify",
+            )
+        )
+        await session.commit()
+
+
+async def main() -> int:
+    from app.core.config import settings
+    from app.core.database import async_session_factory, init_db
+    from app.services.tenants import get_or_create_tenant
 
     await init_db()
     async with async_session_factory() as session:
-        tenant = await get_or_create_default_tenant(session)
+        tenant = await get_or_create_tenant(
+            session, VERIFY_TENANT_SLUG, name="RAG Verification"
+        )
         await session.commit()
-        tenant_id = tenant.id
+        # Read every field off the instance here, inside the open session, rather
+        # than holding the ORM object and touching it later. Committing expires
+        # the attributes, so any later access from outside this block would have
+        # to lazily reload them — and after the session closes that raises
+        # DetachedInstanceError instead. Plain values cannot go stale that way.
+        tenant_id, tenant_slug, tenant_name = tenant.id, tenant.slug, tenant.name
 
-    print(f"tenant: {tenant.name} ({tenant_id})")
+    # This script deletes the whole knowledge base for whichever tenant it runs
+    # as. On its own tenant that is exactly what makes it repeatable; on the
+    # live one it would erase real business knowledge on the first line. The
+    # slug is a constant, so the only way to get here is someone pointing the
+    # script at production — refuse rather than trust that they meant to.
+    if tenant_slug == settings.default_tenant_slug:
+        print(
+            f"refusing to run: this would wipe the live tenant's knowledge base\n"
+            f"  tenant {tenant_slug!r} is DEFAULT_TENANT_SLUG — the one the bot "
+            f"answers from.\n"
+            f"  It must run as {VERIFY_TENANT_SLUG!r}."
+        )
+        return 1
+
+    try:
+        return await _verify(tenant_id, tenant_name)
+    finally:
+        await _purge(tenant_id)
+        _ok("verification rows removed")
+
+
+async def _verify(tenant_id: Any, tenant_name: str) -> int:
+    from sqlalchemy import delete, select
+
+    from app.core.config import settings
+    from app.core.database import async_session_factory
+    from app.models.knowledge_base import KnowledgeBase
+    from app.services.llm import LLMError
+    from app.services.rag import ingest_document, search
+    from app.services.replies import build_reply
+
+    print(f"tenant: {tenant_name} ({tenant_id})")
     print(f"embeddings: {settings.embedding_provider}:{settings.embedding_model}")
     print(f"chain: {', '.join(settings.llm_models)}")
     print(f"floor: {settings.rag_min_score}  top_k: {settings.rag_top_k}\n")
@@ -299,29 +384,8 @@ async def main() -> int:
             print(f"         {reply.text[:150]}")
 
     print("\n--- cleanup ---")
-    async with async_session_factory() as session:
-        await session.execute(
-            delete(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
-        )
-        # Every conversation this run opened is tagged with the same peer.
-        await session.execute(
-            delete(Message).where(
-                Message.conversation_id.in_(
-                    select(Conversation.id).where(
-                        Conversation.tenant_id == tenant_id,
-                        Conversation.customer_phone == "rag-verify",
-                    )
-                )
-            )
-        )
-        await session.execute(
-            delete(Conversation).where(
-                Conversation.tenant_id == tenant_id,
-                Conversation.customer_phone == "rag-verify",
-            )
-        )
-        await session.commit()
-    _ok("verification rows removed")
+    # The removal itself lives in _purge so that it also runs when this function
+    # is interrupted; see main().
 
     if failures:
         print(f"\n{len(failures)} failure(s)")
