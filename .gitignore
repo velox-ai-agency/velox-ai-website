@@ -19,9 +19,17 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
-# Local data
+# Local data. Everything under knowledge/ is a customer's own business content
+# and stays on the machine it was imported on.
 knowledge/*
 !knowledge/.gitkeep
+# The three demo tenants are the exception: they are synthetic fixtures written
+# to exercise ingest -> retrieval -> reply, contain no real business, and are
+# useless if they only exist on one laptop. Nothing else under knowledge/ is
+# ever un-ignored, so a real tenant cannot be committed by accident.
+!knowledge/demo-coffee/
+!knowledge/demo-oud/
+!knowledge/demo-clinic/
 *.log
 
 # Editors / OS

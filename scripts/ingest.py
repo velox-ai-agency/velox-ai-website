@@ -75,6 +75,12 @@ def _read(path: pathlib.Path) -> str:
 
 def _parse_args() -> argparse.Namespace:
     """Read the command line."""
+    # Imported here rather than at module level: this file re-execs itself into
+    # the venv before any application import can succeed, and the parser is the
+    # first thing that needs one. The dialect list comes from the same constant
+    # the reply path uses, so the two cannot drift.
+    from app.services.prompts import DIALECT_GUIDELINES
+
     parser = argparse.ArgumentParser(
         description="Load markdown/text files into a tenant's knowledge base.",
         epilog=(
@@ -93,6 +99,21 @@ def _parse_args() -> argparse.Namespace:
         "--tenant",
         default=None,
         help="Tenant slug to load into. Defaults to the configured default tenant.",
+    )
+    parser.add_argument(
+        "--name",
+        default=None,
+        help="Display name for a tenant this run creates. This is the business "
+        "name the reply prompt uses, so a slug left here has the bot introducing "
+        "itself as 'demo-coffee'. Ignored for an existing tenant.",
+    )
+    parser.add_argument(
+        "--dialect",
+        default="egyptian",
+        choices=sorted(DIALECT_GUIDELINES),
+        help="Reply dialect for a tenant this run creates. Ignored for one that "
+        "already exists — change that tenant's own dialect instead, or replies "
+        "silently keep the old one.",
     )
     parser.add_argument(
         "--dry-run",
@@ -118,6 +139,7 @@ async def main() -> int:
     from app.core.config import settings
     from app.core.database import async_session_factory, init_db
     from app.models.knowledge_base import KnowledgeBase
+    from app.models.tenant import Tenant
     from app.services.rag import (
         chunk_text,
         discover_documents,
@@ -137,16 +159,29 @@ async def main() -> int:
     slug = args.tenant or settings.default_tenant_slug
     await init_db()
     async with async_session_factory() as session:
+        # A dry run resolves the tenant but must not create one. Its help text
+        # promises it writes nothing, and a tenant row is a write — the first
+        # version committed one here and then reported that nothing was written.
+        if args.dry_run:
+            existing = (
+                await session.execute(select(Tenant).where(Tenant.slug == slug))
+            ).scalar_one_or_none()
+            tenant_id = existing.id if existing else None
+            tenant_name = existing.name if existing else f"(would create: {slug})"
         # The default tenant is fetched through the same helper the application
         # uses, so that creating it here gives it the name the app would have
         # given it. Creating it directly from the slug would name it "default",
         # and this is the one path that runs before the app ever has.
-        if args.tenant:
-            tenant = await get_or_create_tenant(session, args.tenant)
+        elif args.tenant:
+            tenant = await get_or_create_tenant(
+                session, args.tenant, name=args.name, dialect=args.dialect
+            )
+            await session.commit()
+            tenant_id, tenant_name = tenant.id, tenant.name
         else:
             tenant = await get_or_create_default_tenant(session)
-        await session.commit()
-        tenant_id, tenant_name = tenant.id, tenant.name
+            await session.commit()
+            tenant_id, tenant_name = tenant.id, tenant.name
 
     # Printed before anything is written, so the destination is never in doubt.
     print(f"tenant:   {tenant_name} ({slug})")
