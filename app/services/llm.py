@@ -261,10 +261,15 @@ async def chat_completion(
                     },
                 )
             except httpx.HTTPError as exc:
+                # httpcore builds every transport exception without a message, so
+                # `str(exc)` is "" for a timeout, a reset connection and a refused
+                # connect alike — a bare "transport error: " tells you nothing.
+                # The type name is the only thing the exception reliably carries.
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 failures.append(
-                    ModelFailure(entry.provider.name, entry.model, f"transport error: {exc}")
+                    ModelFailure(entry.provider.name, entry.model, f"transport error: {detail}")
                 )
-                logger.warning("llm.transport_error model=%s error=%s", label, exc)
+                logger.warning("llm.transport_error model=%s error=%s", label, detail)
                 continue
 
             if response.status_code >= 400:

@@ -401,21 +401,30 @@ async def _ask(
     from app.services.rag import build_knowledge_block, search
     from app.services.replies import build_reply
 
+    # Read the tenant's columns while the instance is certainly live. A rollback
+    # below expires every ORM instance in the session, and re-loading an expired
+    # attribute from async code raises MissingGreenlet — so the *next* case would
+    # crash on `tenant.id`, turning one failed case into a dead run at exactly the
+    # moment the run is measuring a model that fails.
+    tenant_id = tenant.id
+    tenant_slug = tenant.slug
+    tenant_dialect = tenant.dialect
+
     print(f"\n  Q{index} [{case.kind}]: {case.question}")
     if case.note:
         for line in textwrap.wrap(case.note, 72):
             print(f"         {line}")
 
     conversation = Conversation(
-        tenant_id=tenant.id,
-        customer_phone=f"{PEER_PREFIX}{tenant.slug}-{index}",
+        tenant_id=tenant_id,
+        customer_phone=f"{PEER_PREFIX}{tenant_slug}-{index}",
         channel="evolution",
     )
     session.add(conversation)
     await session.flush()
     session.add(
         Message(
-            tenant_id=tenant.id,
+            tenant_id=tenant_id,
             conversation_id=conversation.id,
             role="user",
             content=case.question,
@@ -423,13 +432,19 @@ async def _ask(
     )
     await session.commit()
 
+    # Read the id while the instance is live, for the same reason the tenant's
+    # columns are read above: the retrieval block below can roll the session
+    # back and then continue to the reply rather than returning, which would
+    # leave `conversation.id` to be re-loaded from async code.
+    conversation_id = conversation.id
+
     # Retrieval is run once on its own so the retrieved documents can be printed.
     # build_reply will run it again internally against the same query; showing it
     # here is what separates "retrieval found the wrong document" from "the model
     # misread the right one", which are different bugs with different fixes.
     titles: list[str] = []
     try:
-        chunks = await search(session, tenant.id, case.question)
+        chunks = await search(session, tenant_id, case.question)
         titles = [c.title for c in chunks]
         block = build_knowledge_block(chunks)
         print(f"         retrieved: {', '.join(titles) if titles else '(nothing)'}")
@@ -445,7 +460,7 @@ async def _ask(
 
     started = time.monotonic()
     try:
-        result = await build_reply(session, tenant.id, conversation.id)
+        result = await build_reply(session, tenant_id, conversation_id)
     except (LLMError, LookupError, ValueError, SQLAlchemyError) as exc:
         await session.rollback()
         report.fail(f"reply raised {type(exc).__name__}: {exc}")
@@ -514,19 +529,19 @@ async def _ask(
     # model drifted to its default register). Only a contamination is a failure:
     # the markers are sparse, so a correct Gulf answer that happens to use none
     # of them proves nothing and must not be reported as one.
-    other = GULF_MARKERS if tenant.dialect == "egyptian" else EGYPTIAN_MARKERS
+    other = GULF_MARKERS if tenant_dialect == "egyptian" else EGYPTIAN_MARKERS
     leaked = _markers(answer, other)
     if leaked:
-        report.fail(f"Q{index}: {tenant.dialect} tenant answered with {leaked}")
+        report.fail(f"Q{index}: {tenant_dialect} tenant answered with {leaked}")
 
-    msa = _msa_markers(answer, tenant.dialect)
+    msa = _msa_markers(answer, tenant_dialect)
     if msa:
-        report.fail(f"Q{index}: formal Arabic in a {tenant.dialect} reply: {', '.join(msa)}")
+        report.fail(f"Q{index}: formal Arabic in a {tenant_dialect} reply: {', '.join(msa)}")
     elif MSA_TANWIN.search(answer):
-        report.warn(f"Q{index}: tanwin in a {tenant.dialect} reply — check the register")
+        report.warn(f"Q{index}: tanwin in a {tenant_dialect} reply — check the register")
 
     if not leaked and not msa:
-        own = _markers(answer, GULF_MARKERS if tenant.dialect == "gulf" else EGYPTIAN_MARKERS)
+        own = _markers(answer, GULF_MARKERS if tenant_dialect == "gulf" else EGYPTIAN_MARKERS)
         report.ok(f"no contamination (own markers used: {own or 'none'})")
 
 
@@ -604,6 +619,10 @@ async def main() -> int:
             print(f"    {len(rows)} chunk(s) in the knowledge base")
 
             for index, case in enumerate(group.cases, start=1):
+                # A rollback inside _ask expires the tenant instance, and the next
+                # case would then die loading `tenant.id` from async code rather
+                # than reporting a failed case. Reload before each one.
+                await session.refresh(tenant)
                 await _ask(report, session, tenant, case, index, kb_text)
 
     # Cleanup is scoped to the demo tenants and to this script's own peer prefix,
