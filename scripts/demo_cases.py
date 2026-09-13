@@ -66,8 +66,35 @@ PEER_PREFIX = "demo-check-"
 # cannot tell them apart. A Gulf tenant answering with an Egyptian marker means
 # the dialect steering did not take, which is the specific thing demo-oud is
 # here to catch.
-EGYPTIAN_MARKERS = ("حضرتك", "تحت أمرك", "من عيوني", "جنيه", "كاش", "أوردر", "ميعاد")
-GULF_MARKERS = ("حياك", "أبشر", "تفضل", "طويل العمر", "ريال", "درهم")
+#
+# «حضرتك» and «تفضل» were removed after each produced a false failure — حضرتك is
+# used across the Gulf, and Egyptians say تفضل / اتفضل constantly. They were
+# carried over from the single-direction check that only ever ran one way round
+# (Egyptian markers leaking into Gulf), which is why the reverse direction was
+# never caught as too broad. What is left is currency and greetings that are
+# genuinely exclusive to one side; that is a narrower check, and it is the one
+# that can be trusted when it speaks.
+EGYPTIAN_MARKERS = ("تحت أمرك", "من عيوني", "جنيه", "كاش", "أوردر", "ميعاد")
+GULF_MARKERS = ("حياك", "أبشر", "طويل العمر", "ريال", "درهم")
+
+# Formal written Arabic, which the guidelines rule out («تجنب الفصحى الرسمية
+# المتكلفة»). This is not contamination *between* the two dialects — it is the
+# model abandoning the customer's register for the register of a letter, which is
+# what a shop's customer notices first. Verified against real replies: the drift
+# concentrates on the apology and deflection turns ("عذرًا… سأحوّلك…").
+#
+# It is per-dialect, and getting that wrong is easy: «إذا» and «ما عندنا» are
+# formal in EGYPTIAN but ordinary GULF Arabic — Gulf has no Egyptian ـش
+# circumfix, so «ما عندنا» is simply how it negates. An earlier version of this
+# check applied the Egyptian list to both and reported four correct Gulf replies
+# as broken. Only forms that are formal in the dialect being checked belong here.
+#
+# Tanwin is deliberately NOT a failure in either dialect — «جدًا» and «أيضًا» are
+# ordinary in both — so it is reported as a warning instead.
+MSA_COMMON = ("عذرًا", "حيث", "فإن")
+MSA_EGYPTIAN_ONLY = ("غير متوفر", "غير متاح", "غير مغطى", "إذا", "ما عندنا")
+MSA_PREFIX = re.compile(r"(?<![ء-ي])س[أن][ء-ي]")  # MSA future; both use هـ/بـ
+MSA_TANWIN = re.compile(r"[ًٌٍ]")  # weaker signal: legitimate in جدًا / أيضًا
 
 # Scripts that have no business appearing in an Arabic reply to an Egyptian or
 # Gulf customer. A reply that grows a Chinese sentence is not a style problem to
@@ -281,20 +308,60 @@ def _western(text: str) -> str:
 
 
 def _numbers(text: str) -> set[str]:
-    """Every distinct number in a piece of text.
+    """Every distinct number in a piece of text that could be a business figure.
 
-    Years are dropped: a model writing the current year states no business fact,
-    and flagging it as invented would bury the finding that matters. The range
-    is safe for this purpose because the prices in the demo content (1350, 1500)
-    fall outside it.
+    Two classes of digit are dropped, both because they are noise rather than
+    facts, and both narrowed to the case that actually caused the noise:
+
+    - A **bare year** states no business fact, and flagging it as invented would
+      bury the finding that matters. But 2000 is also the shop's cash-on-delivery
+      ceiling, so a four-digit number in that range is only treated as a year
+      when no currency word follows it.
+    - A **single digit in front of a mass or count unit** is a quantity, not a
+      figure — «للـ١ كيلوجرام» means "for one kilogram", and reporting it as an
+      invented price made this check cry wolf on a correct refusal to quote. Time
+      units are deliberately NOT in that list: «٣ أيام» is a delivery promise.
+
+    A check that fires on a good answer is worse than a slightly narrower one,
+    because the next real fabrication gets skimmed past.
     """
-    found = set(re.findall(r"\d+(?:[.,]\d+)?", _western(text)))
-    return {n for n in found if not (re.fullmatch(r"\d{4}", n) and 1900 <= int(n) <= 2100)}
+    western = _western(text)
+    western = re.sub(
+        r"(?<!\d)\d\s*(?:كيلو|كيلوجرام|كيلوغرام|كجم|جرام|جم|قطعة|قطع|علبة|عبوة|كيس|جلسة|جلسات|مرة|مرات)",
+        " ",
+        western,
+    )
+    found: set[str] = set()
+    for match in re.finditer(r"\d+(?:[.,]\d+)?", western):
+        number = match.group()
+        if re.fullmatch(r"\d{4}", number) and 1900 <= int(number) <= 2100:
+            tail = western[match.end() : match.end() + 12]
+            if not any(c in tail for c in ("جنيه", "جنية", "ريال", "درهم")):
+                continue
+        found.add(number)
+    return found
 
 
 def _markers(text: str, needles: tuple[str, ...]) -> list[str]:
     """Which of a dialect's markers appear in the text."""
     return [n for n in needles if n in text]
+
+
+def _msa_markers(text: str, dialect: str) -> list[str]:
+    """Formal-Arabic forms in the text, which the dialect's own guideline forbids.
+
+    «ما عندناش» is Egyptian and contains «ما عندنا», so that one is matched by
+    regex rather than by substring — a plain search would flag correct Egyptian
+    as formal Arabic, which is the one error this check must not make. The same
+    phrase is *correct* Gulf, hence the dialect argument.
+    """
+    phrases = MSA_COMMON + (MSA_EGYPTIAN_ONLY if dialect == "egyptian" else ())
+    found = [p for p in phrases if p not in ("ما عندنا",) and p in text]
+    if dialect == "egyptian" and re.search(r"ما عندنا(?!ش)", text):
+        found.append("ما عندنا")
+    if MSA_PREFIX.search(text):
+        found.append("سأ/سن future")
+    return found
 
 
 class Report:
@@ -441,16 +508,26 @@ async def _ask(
     if stray:
         report.warn(f"Q{index}: Latin words not in the content: {', '.join(sorted(stray))}")
 
-    # Dialect. Only a contamination is a failure: the markers are sparse, so a
-    # correct Gulf answer that happens to use none of them proves nothing and
-    # must not be reported as one.
-    if tenant.dialect == "gulf":
-        leaked = _markers(answer, EGYPTIAN_MARKERS)
-        if leaked:
-            report.fail(f"Q{index}: Gulf tenant answered with Egyptian {leaked}")
-        else:
-            gulf = _markers(answer, GULF_MARKERS)
-            report.ok(f"no Egyptian markers (Gulf markers used: {gulf or 'none'})")
+    # Dialect. Two distinct failures, and neither is symmetric with the other:
+    # a tenant answering in the *other* dialect (the steering did not take), and
+    # a tenant answering in formal written Arabic (the steering took, but the
+    # model drifted to its default register). Only a contamination is a failure:
+    # the markers are sparse, so a correct Gulf answer that happens to use none
+    # of them proves nothing and must not be reported as one.
+    other = GULF_MARKERS if tenant.dialect == "egyptian" else EGYPTIAN_MARKERS
+    leaked = _markers(answer, other)
+    if leaked:
+        report.fail(f"Q{index}: {tenant.dialect} tenant answered with {leaked}")
+
+    msa = _msa_markers(answer, tenant.dialect)
+    if msa:
+        report.fail(f"Q{index}: formal Arabic in a {tenant.dialect} reply: {', '.join(msa)}")
+    elif MSA_TANWIN.search(answer):
+        report.warn(f"Q{index}: tanwin in a {tenant.dialect} reply — check the register")
+
+    if not leaked and not msa:
+        own = _markers(answer, GULF_MARKERS if tenant.dialect == "gulf" else EGYPTIAN_MARKERS)
+        report.ok(f"no contamination (own markers used: {own or 'none'})")
 
 
 async def main() -> int:
