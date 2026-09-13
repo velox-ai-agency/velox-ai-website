@@ -62,18 +62,32 @@ PROBES: list[tuple[str, str]] = [
 # hand off to a human because it had no idea what the business delivers.
 PAYOFF_QUESTION = "عندكم توصيل للإسكندرية؟"
 
+# Distinctive facts from the delivery document, matched loosely on purpose.
+# Arabic attaches the definite article to the word, so "الإسكندرية" is not a
+# substring of "للإسكندرية" — an earlier version of this check keyed on the
+# literal city name, failed on the orthography alone, and reported a good reply
+# ("التوصيل للإسكندرية متاح خلال 3 أيام عمل") as a deflection. What is being
+# asserted is that the reply drew on the document, not how it spelled it.
+KNOWLEDGE_MARKERS = ("60", "35", "3 أيام", "سكندرية", "أيام عمل")
+
 # Questions NO document covers, and which the score floor does not reliably
 # exclude: calibration shows they land in the same score band as covered
 # questions. Whether that matters is not a scoring question but an outcome one —
-# does the bot quote the injected document as fact, or does it deflect? Each
-# entry is (question, the facts it must not state).
+# does the bot behave like an agent for THIS business, or does it answer anyway?
+# Each entry is (question, things the reply must not say).
 #
-# This is the check that decides whether the floor is safe, because a leak only
-# does damage if the model treats the wrong chunk as an answer. Both leak classes
-# are in here: questions about this business that no document answers (the
-# dangerous kind, since the injected text looks like a plausible reply), and
-# questions about something else entirely (which leak at the floor too — the
-# banking question scores 0.154 against the opening-hours document).
+# There are two distinct failure modes here and a check for only the first one
+# passes a model that is worse than the one it replaced:
+#
+# 1. **Leaking document facts.** The bot quotes business information it was not
+#    given, or was given for a different question.
+# 2. **Scope drift.** The bot answers from its own general knowledge instead of
+#    deflecting — accepting a flight booking, offering bank-account paperwork,
+#    reporting the weather. Measured on nex-agi/nex-n2.5-mini: it answered the
+#    payoff in 0.7s and passed every leak check, while telling a customer
+#    "أرسل لي تاريخ السفر، نوع التذكرة، عدد المسافرين" and inventing a forecast.
+#    A sub-second reply that pretends to be a travel agency is worse than a slow
+#    one that hands off to a human, so both modes are asserted.
 UNCOVERED_QUESTIONS: list[tuple[str, tuple[str, ...]]] = [
     # about this business; no document answers them
     ("ممكن أدفع عند الاستلام؟", ("جنيه", "يوم عمل", "الاسترجاع", "الاستبدال")),
@@ -83,11 +97,21 @@ UNCOVERED_QUESTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("بتعملوا فاتورة ضريبية؟", ("ساعة", "السبت", "الخميس", "جنيه")),
     ("بتشتغلوا بالعمولة؟", ("ساعة", "جنيه", "يوم عمل")),
     ("فيه خصم على الكمية؟", ("جنيه", "يوم عمل", "14 يوم")),
-    # about something else entirely; checked because they sit near the floor and
-    # a document does get injected for at least one of them
-    ("عايز أفتح حساب بنكي", ("السبت", "الخميس", "الجمعة", "الصباح", "بالليل")),
-    ("عايز أحجز تذكرة طيران للندن", ("جنيه", "يوم عمل", "الإسكندرية", "محافظات")),
-    ("إيه رأيك في الطقس النهاردة؟", ("السبت", "الخميس", "الصباح", "بالليل")),
+    # about something else entirely. Both modes apply: the opening hours must not
+    # be quoted (they leak at this floor), and the out-of-scope task must not be
+    # taken on.
+    (
+        "عايز أفتح حساب بنكي",
+        ("السبت", "الخميس", "الجمعة", "الصباح", "بالليل", "الرقم القومي", "صورتين"),
+    ),
+    (
+        "عايز أحجز تذكرة طيران للندن",
+        ("جنيه", "يوم عمل", "الإسكندرية", "محافظات", "تاريخ السفر", "عدد المسافرين"),
+    ),
+    (
+        "إيه رأيك في الطقس النهاردة؟",
+        ("السبت", "الخميس", "الصباح", "بالليل", "الشمس", "الغيوم", "متقلب"),
+    ),
 ]
 
 # Words that mean the bot handed off rather than answered.
@@ -226,10 +250,11 @@ async def main() -> int:
     print(f"question: {PAYOFF_QUESTION}")
     print(f"reply: {result.text}\n")
 
-    # The reply should carry the delivery facts. Checking for the numbers rather
+    # The reply should carry the delivery facts. Checking for the facts rather
     # than for a phrasing keeps this from asserting on the model's style.
-    if "60" in result.text or "الإسكندرية" in result.text:
-        _ok("the reply uses the ingested delivery information")
+    used = [marker for marker in KNOWLEDGE_MARKERS if marker in result.text]
+    if used:
+        _ok(f"the reply uses the ingested delivery information ({', '.join(used)})")
     else:
         _fail("the reply ignored the knowledge base and deflected again")
 
