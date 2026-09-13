@@ -130,8 +130,56 @@ class Settings(BaseSettings):
     )
 
 
-    # Embeddings
-    embedding_dimension: int = Field(default=1536, description="Embedding vector dimension")
+    # Embeddings / RAG
+    # Both working embedding models on NVIDIA are 2048-dimensional. The column
+    # width is fixed at migration time, so changing this needs a migration and a
+    # full re-embed — vectors of different widths are not comparable.
+    embedding_provider: str = Field(
+        default="nvidia",
+        description="Provider serving embeddings; must name a registered provider",
+    )
+    embedding_model: str = Field(
+        default="nvidia/nemotron-3-embed-1b",
+        description="Embedding model. Verified multilingual and the best of the "
+        "two this account can reach: both rank the correct Arabic document "
+        "first, but this one spreads the scores wider (0.100-0.465 against "
+        "0.116-0.328), which is what leaves room for a usable floor. The other "
+        "five embedding models in NVIDIA's catalogue 404 for this account. "
+        "scripts/calibrate_retrieval.py re-measures this.",
+    )
+    embedding_dimension: int = Field(
+        default=2048, description="Embedding vector dimension; must match the column"
+    )
+    embedding_batch_size: int = Field(
+        default=32, description="How many texts to embed per request"
+    )
+    rag_enabled: bool = Field(
+        default=True, description="Inject retrieved knowledge into the reply prompt"
+    )
+    rag_top_k: int = Field(default=5, description="Max knowledge chunks to retrieve")
+    rag_min_score: float = Field(
+        default=0.14,
+        description="Minimum cosine similarity for a chunk to be used; below it "
+        "no knowledge is injected at all. Measured, not guessed: "
+        "scripts/calibrate_retrieval.py scores a labelled Egyptian-Arabic query "
+        "set against the live embedding model. Relevant questions score "
+        "0.100-0.465 and irrelevant ones ('عايز أحجز تذكرة طيران للندن') reach "
+        "0.128, so the classes OVERLAP — no floor separates them cleanly with "
+        "either embedding model this account can reach. 0.14 sits in the widest "
+        "gap available: it excludes every irrelevant query in the set and keeps "
+        "11 of the 12 relevant ones. The two errors are not symmetric, which is "
+        "why the floor is placed high rather than at the midpoint: set too high "
+        "the bot says it will transfer the customer, which is safe; set too low "
+        "it is handed loosely-related text to quote as fact, which is not. "
+        "Re-run the calibration on real traffic before trusting the margin — it "
+        "is three documents, one language, eighteen queries.",
+    )
+    rag_chunk_chars: int = Field(
+        default=900, description="Target characters per knowledge chunk"
+    )
+    rag_chunk_overlap: int = Field(
+        default=150, description="Characters of overlap between adjacent chunks"
+    )
 
     # Server
     host: str = Field(default="0.0.0.0", description="Server host")

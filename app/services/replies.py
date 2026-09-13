@@ -4,13 +4,16 @@ import logging
 from uuid import UUID
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.message import Message
 from app.models.tenant import Tenant
+from app.services.embeddings import EmbeddingError
 from app.services.llm import CompletionResult, chat_completion
 from app.services.prompts import load_history, resolve_system_prompt
+from app.services.rag import build_knowledge_block, search
 
 logger = logging.getLogger(__name__)
 
@@ -52,21 +55,46 @@ async def build_reply(
     if not history:
         raise ValueError(f"conversation {conversation_id} has no messages to reply to")
 
+    # Retrieval is keyed on the customer's latest turn, which is the one the
+    # reply has to answer. Both failure modes degrade to the no-knowledge case
+    # rather than failing the request: an answer without business context is
+    # still a useful answer, and this burst is already committed. The savepoint
+    # is what makes the database case survivable — a failed SELECT would
+    # otherwise abort the transaction and take the assistant-message insert
+    # down with it, turning a degraded reply into no reply at all.
+    knowledge = ""
+    if settings.rag_enabled:
+        last_user = next(
+            (m["content"] for m in reversed(history) if m["role"] == "user"), ""
+        )
+        try:
+            async with session.begin_nested():
+                chunks = await search(session, tenant_id, last_user, client=client)
+            knowledge = build_knowledge_block(chunks)
+        except (EmbeddingError, SQLAlchemyError) as exc:
+            logger.warning(
+                "reply.retrieval_failed tenant=%s conversation=%s error=%s",
+                tenant_id,
+                conversation_id,
+                exc,
+            )
+
     models = (tenant.settings or {}).get("models")
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
         models = None
 
     result = await chat_completion(
-        [{"role": "system", "content": system_prompt}, *history],
+        [{"role": "system", "content": system_prompt + knowledge}, *history],
         models=models,
         client=client,
     )
     logger.info(
-        "reply.generated tenant=%s conversation=%s model=%s history=%d",
+        "reply.generated tenant=%s conversation=%s model=%s history=%d knowledge_chars=%d",
         tenant_id,
         conversation_id,
         result.model,
         len(history),
+        len(knowledge),
     )
     return result
 

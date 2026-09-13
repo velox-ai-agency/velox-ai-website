@@ -87,11 +87,13 @@ class CompletionResult:
     failures: list[ModelFailure] = field(default_factory=list)
 
 
-def _registry() -> dict[str, Provider]:
+def provider_registry() -> dict[str, Provider]:
     """Build the provider registry from current settings.
 
     Rebuilt per call rather than cached at import time so that a test (or a
-    process that reloads configuration) sees current values.
+    process that reloads configuration) sees current values. Public because the
+    embeddings client resolves its provider through the same registry, so a
+    provider's base URL and key are configured in exactly one place.
     """
     return {
         "openrouter": Provider(
@@ -124,7 +126,7 @@ def resolve_chain(models: list[str] | None = None) -> list[ChainEntry]:
         default provider rather than being dropped, so a typo still surfaces as
         a visible failure instead of silently shortening the chain.
     """
-    registry = _registry()
+    registry = provider_registry()
     default = registry.get(settings.llm_default_provider) or registry["openrouter"]
     entries: list[ChainEntry] = []
     for raw in models if models is not None else settings.llm_models:

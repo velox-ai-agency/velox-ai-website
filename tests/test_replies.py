@@ -31,6 +31,7 @@ from tests.conftest import (
     TEST_PEER,
     evolution_message,
     run_worker_once,
+    seed_conversation,
     telegram_update,
 )
 
@@ -81,35 +82,6 @@ async def capture_client(
     await client.aclose()
 
 
-async def _seed_conversation(tenant_id: UUID, *turns: tuple[str, str]) -> UUID:
-    """Create a conversation and append each ``(role, content)`` turn.
-
-    Each turn is committed on its own, mirroring how the worker writes them: the
-    ``created_at`` default is the transaction timestamp, so turns sharing a
-    transaction would tie and fall back to an arbitrary id ordering.
-    """
-    async with async_session_factory() as session:
-        conversation = Conversation(
-            tenant_id=tenant_id, customer_phone=TEST_PEER, channel=TEST_CHANNEL
-        )
-        session.add(conversation)
-        await session.commit()
-        conversation_id = conversation.id
-
-    for role, content in turns:
-        async with async_session_factory() as session:
-            session.add(
-                Message(
-                    tenant_id=tenant_id,
-                    conversation_id=conversation_id,
-                    role=role,
-                    content=content,
-                )
-            )
-            await session.commit()
-    return conversation_id
-
-
 class TestBuildReply:
     """Assembling the request sent to the model."""
 
@@ -118,7 +90,7 @@ class TestBuildReply:
     ) -> None:
         """The model receives the tenant's persona, then the history in order."""
         client, bodies = capture_client
-        conversation_id = await _seed_conversation(tenant_id, ("user", USER_TEXT))
+        conversation_id = await seed_conversation(tenant_id, ("user", USER_TEXT))
 
         async with async_session_factory() as session:
             tenant = await session.get(Tenant, tenant_id)
@@ -134,7 +106,7 @@ class TestBuildReply:
     async def test_previous_turns_are_included(self, tenant_id, capture_client) -> None:
         """A follow-up message arrives with the conversation behind it."""
         client, bodies = capture_client
-        conversation_id = await _seed_conversation(
+        conversation_id = await seed_conversation(
             tenant_id,
             ("user", "السلام عليكم"),
             ("assistant", "وعليكم السلام"),
@@ -150,7 +122,7 @@ class TestBuildReply:
     async def test_tenant_model_override_is_honoured(self, tenant_id, capture_client) -> None:
         """A tenant can pin their own model chain in settings."""
         client, bodies = capture_client
-        conversation_id = await _seed_conversation(tenant_id, ("user", USER_TEXT))
+        conversation_id = await seed_conversation(tenant_id, ("user", USER_TEXT))
 
         async with async_session_factory() as session:
             tenant = await session.get(Tenant, tenant_id)
@@ -188,7 +160,7 @@ class TestPersistAssistantMessage:
 
     async def test_reply_and_token_usage_are_stored(self, tenant_id) -> None:
         """The assistant turn is persisted with its token count."""
-        conversation_id = await _seed_conversation(tenant_id)
+        conversation_id = await seed_conversation(tenant_id)
         result = CompletionResult(text="أهلاً بيك", model=FAKE_MODEL, completion_tokens=9)
 
         async with async_session_factory() as session:

@@ -23,6 +23,7 @@ from app.core.database import async_session_factory, init_db
 from app.core.redis import close_redis, get_redis
 from app.main import app
 from app.models.conversation import Conversation
+from app.models.knowledge_base import KnowledgeBase
 from app.models.message import Message
 from app.services.llm import CompletionResult
 from app.services.tenants import get_or_create_default_tenant
@@ -79,6 +80,11 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
             await session.execute(
                 delete(Conversation).where(Conversation.tenant_id == tenant_id)
             )
+            # Knowledge outlives a conversation: a leftover chunk would be
+            # retrieved by the next test's reply and silently change its prompt.
+            await session.execute(
+                delete(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
+            )
             await session.commit()
 
     await _purge()
@@ -126,6 +132,83 @@ def stub_llm(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str]]:
     monkeypatch.setattr("app.services.replies.chat_completion", _fake_completion)
     monkeypatch.setattr("app.workers.tasks.send_reply", _fake_send)
     return sent
+
+
+def fake_vector(*, axis: int = 0) -> list[float]:
+    """A unit vector along one axis, for dictating cosine similarity.
+
+    Two vectors on the same axis score 1.0 against each other, two on different
+    axes score 0.0. That is enough to place a stored chunk above or below the
+    relevance floor without an embedding model anywhere in the loop.
+
+    Args:
+        axis: Which component is 1.0.
+
+    Returns:
+        A vector of the configured embedding width.
+    """
+    values = [0.0] * settings.embedding_dimension
+    values[axis] = 1.0
+    return values
+
+
+@pytest.fixture(autouse=True)
+def stub_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep embedding calls off the network.
+
+    Autouse for the same reason as ``stub_llm``: retrieval runs inside the reply
+    path, so any test that generates a reply would otherwise reach a live
+    provider. Patched in ``app.services.rag`` because that is where they are
+    looked up — not where they are defined.
+
+    Retrieval tests override these with vectors of their own choosing; every
+    other test gets a fixed vector, which matches nothing stored.
+    """
+
+    async def _fake_query(text: str, **kwargs: Any) -> list[float]:
+        return fake_vector()
+
+    async def _fake_passages(texts: list[str], **kwargs: Any) -> list[list[float]]:
+        return [fake_vector() for _ in texts]
+
+    monkeypatch.setattr("app.services.rag.embed_query", _fake_query)
+    monkeypatch.setattr("app.services.rag.embed_passages", _fake_passages)
+
+
+async def seed_conversation(tenant_id: UUID, *turns: tuple[str, str]) -> UUID:
+    """Create a test conversation and append each ``(role, content)`` turn.
+
+    Each turn is committed on its own, mirroring how the worker writes them: the
+    ``created_at`` default is the transaction timestamp, so turns sharing a
+    transaction would tie and fall back to an arbitrary id ordering.
+
+    Args:
+        tenant_id: Owning tenant.
+        turns: The conversation so far, oldest first.
+
+    Returns:
+        The new conversation's id.
+    """
+    async with async_session_factory() as session:
+        conversation = Conversation(
+            tenant_id=tenant_id, customer_phone=TEST_PEER, channel=TEST_CHANNEL
+        )
+        session.add(conversation)
+        await session.commit()
+        conversation_id = conversation.id
+
+    for role, content in turns:
+        async with async_session_factory() as session:
+            session.add(
+                Message(
+                    tenant_id=tenant_id,
+                    conversation_id=conversation_id,
+                    role=role,
+                    content=content,
+                )
+            )
+            await session.commit()
+    return conversation_id
 
 
 def telegram_update(text: str, update_id: int, peer: str = TEST_PEER) -> dict[str, Any]:
