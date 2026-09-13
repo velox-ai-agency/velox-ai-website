@@ -153,7 +153,7 @@ class WorkerSettings:
 
     Run with::
 
-        .venv/bin/arq app.workers.settings.WorkerSettings
+        .venv/bin/arq app.workers.tasks.WorkerSettings
     """
 
     functions = [flush_session]
