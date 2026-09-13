@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core.logging import configure_logging
 from app.models.message import Message
 from app.services.channels import send_reply
 from app.services.conversations import get_or_create_conversation
@@ -139,7 +140,16 @@ async def flush_session(
 
 
 async def _on_startup(ctx: dict[str, Any]) -> None:
-    """Log worker readiness."""
+    """Configure logging, then log worker readiness.
+
+    The worker is a separate process from the API and does not inherit the
+    API's logging setup. Without this it runs at Python's default WARNING
+    level, so every INFO line is discarded — including ``flush.persisted`` and
+    the channel send results in ``_send_telegram``. That made a successfully
+    delivered reply and a dropped one look identical in the logs, which is
+    exactly the wrong way round for the question "is the bot replying?".
+    """
+    configure_logging(settings.log_level, json_output=settings.log_format == "json")
     logger.info("worker.started queue=%s", ctx.get("redis") and "connected")
 
 

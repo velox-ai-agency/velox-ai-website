@@ -78,6 +78,14 @@ def configure_logging(level: str = "INFO", json_output: bool = True) -> None:
     root.addHandler(handler)
     root.setLevel(level.upper())
 
+    # httpx logs every request at INFO, and it logs the full URL. Telegram's bot
+    # token is part of the URL path, so at INFO every outbound message writes a
+    # live credential into the log file. The request outcome is already logged
+    # by app.services.channels with the token left out, so nothing is lost by
+    # muting this — and the same applies to any future provider that puts a
+    # secret in a query string.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
     # uvicorn installs its own handlers; let records flow to the root logger so
     # everything shares one format.
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
