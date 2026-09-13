@@ -467,15 +467,27 @@ async def main() -> int:
         help="Leave this run's conversations in the database. By default they are "
         "deleted, so a later real test does not inherit them as history.",
     )
+    parser.add_argument(
+        "--models",
+        default=None,
+        help="Comma-separated chain to run these cases against instead of the "
+        "configured one, e.g. 'nvidia:openai/gpt-oss-20b'. The same questions then "
+        "decide which model should be primary, rather than the argument about it.",
+    )
     args = parser.parse_args()
     wanted = args.tenant or [t.slug for t in CASES]
 
     from sqlalchemy import delete, select
 
+    from app.core.config import settings
     from app.core.database import async_session_factory, close_db, init_db
     from app.models.conversation import Conversation
     from app.models.knowledge_base import KnowledgeBase
     from app.models.tenant import Tenant
+
+    if args.models:
+        settings.llm_models = [m.strip() for m in args.models.split(",") if m.strip()]
+        print(f"chain override: {', '.join(settings.llm_models)}")
 
     await init_db()
     report = Report()
