@@ -1,0 +1,57 @@
+"""Tenant model — represents an organization using Velox-AI."""
+
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import JSON, Boolean, String, Text, func
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.core.database import Base
+
+
+class Tenant(Base):
+    """An organization/company using the Velox-AI platform."""
+
+    __tablename__ = "tenants"
+    __table_args__ = (
+        {"schema": None},
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    dialect: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="egyptian",
+        comment="Arabic dialect: egyptian or gulf"
+    )
+    plan: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="free",
+        comment="Subscription tier: free, pro, or enterprise"
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    embedding_model: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        default="openai/text-embedding-3-small",
+        server_default="openai/text-embedding-3-small",
+        comment="Embedding model for this tenant's knowledge base; "
+        "changing it requires re-embedding since vector dimensions differ",
+    )
+    settings: Mapped[dict | None] = mapped_column(
+        JSON, nullable=True,
+        comment="Per-tenant configuration overrides (model, prompt, etc.)"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    # Relationships
+    conversations: Mapped[list["Conversation"]] = relationship(
+        "Conversation", back_populates="tenant", cascade="all, delete-orphan"
+    )
