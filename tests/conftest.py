@@ -8,25 +8,63 @@ Start the stack first::
 
     docker compose up -d
     pytest
+
+The suite must never touch what a running bot is using, and it did: it deletes
+conversations and the knowledge base for the tenant it runs as, and it shares an
+ARQ queue with any live worker, which let a live worker execute test jobs with
+real channel sends. Both are now prevented structurally rather than by asking
+the developer to remember — see ``_refuse_to_run_against_live_data``.
 """
 
-from collections.abc import AsyncIterator
-from typing import Any
-from uuid import UUID
+import os
+import re
 
-import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+# Isolated Redis database for the suite. Buffers, the ARQ queue and tenant
+# bindings all live in Redis, so one override separates all three from a running
+# app at once. This must happen BEFORE anything imports ``app``: ``config.py``
+# builds its Settings singleton at import time, and ``app.workers.tasks`` bakes
+# ``settings.redis_url`` into ``WorkerSettings.redis_settings`` at import too.
+TEST_REDIS_DB = 15
 
-from app.core.config import settings
-from app.core.database import async_session_factory, init_db
-from app.core.redis import close_redis, get_redis
-from app.main import app
-from app.models.conversation import Conversation
-from app.models.knowledge_base import KnowledgeBase
-from app.models.message import Message
-from app.services.llm import CompletionResult
-from app.services.tenants import get_or_create_default_tenant
+# The tenant the suite runs as. Deliberately not the slug in .env: cleanup
+# deletes every Message, Conversation and KnowledgeBase row for whichever tenant
+# resolves here, so pointing it at the live tenant destroys real conversations
+# and any ingested business knowledge.
+TEST_TENANT_SLUG = "pytest-tenant"
+
+
+def _isolated_redis_url() -> str:
+    """Point Redis at a database the running app does not use."""
+    base = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    if not re.search(r"/\d+$", base):
+        base = f"{base}/0"
+    return re.sub(r"/\d+$", f"/{TEST_REDIS_DB}", base)
+
+
+os.environ["REDIS_URL"] = _isolated_redis_url()
+
+from collections.abc import AsyncIterator  # noqa: E402
+from typing import Any  # noqa: E402
+from uuid import UUID  # noqa: E402
+
+import pytest  # noqa: E402
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import delete  # noqa: E402
+
+from app.core.config import settings  # noqa: E402
+
+# Session-wide, not monkeypatched per test: the guard below is session-scoped and
+# would otherwise inspect the live slug before a function-scoped override landed.
+settings.default_tenant_slug = TEST_TENANT_SLUG
+
+from app.core.database import async_session_factory, init_db  # noqa: E402
+from app.core.redis import close_redis, get_redis  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models.conversation import Conversation  # noqa: E402
+from app.models.knowledge_base import KnowledgeBase  # noqa: E402
+from app.models.message import Message  # noqa: E402
+from app.services.llm import CompletionResult  # noqa: E402
+from app.services.tenants import get_or_create_default_tenant  # noqa: E402
 
 # A chat id no real user will collide with, so cleanup is unambiguous.
 TEST_PEER = "555000999"
@@ -37,9 +75,36 @@ FAKE_REPLY = "أهلاً بيك! تحت أمرك في أي وقت."
 FAKE_MODEL = "test/fake-model"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _refuse_to_run_against_live_data() -> None:
+    """Abort the session if the isolation above did not take effect.
+
+    The isolation is set up by import-time side effects, which is exactly the
+    kind of thing a refactor can quietly undo — and the failure mode is silent
+    destruction of whatever the running bot has stored. Asserting here turns
+    that into a loud stop before a single test runs.
+    """
+    from app.core.config import settings
+
+    if not settings.redis_url.endswith(f"/{TEST_REDIS_DB}"):
+        pytest.exit(
+            f"refusing to run: Redis is {settings.redis_url!r}, not database "
+            f"{TEST_REDIS_DB}. The test suite would share a queue and buffers "
+            f"with any running worker.",
+            returncode=1,
+        )
+    if settings.default_tenant_slug != TEST_TENANT_SLUG:
+        pytest.exit(
+            f"refusing to run: default_tenant_slug is "
+            f"{settings.default_tenant_slug!r}, so cleanup would delete live "
+            f"data. Import-time isolation in conftest.py did not apply.",
+            returncode=1,
+        )
+
+
 @pytest.fixture
 async def tenant_id() -> AsyncIterator[UUID]:
-    """Ensure the schema exists and hand back the seeded tenant's id."""
+    """Ensure the schema exists and hand back the seeded test tenant's id."""
     await init_db()
     async with async_session_factory() as session:
         tenant = await get_or_create_default_tenant(session)
@@ -63,6 +128,9 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
     Keys are matched by pattern rather than by exact name so that channel-specific
     buffers (telegram, evolution, whatsapp) are all cleared — leaving an
     evolution key behind makes later tests see a previous test's messages.
+
+    Every Redis key here lives in the suite's own database (see
+    ``TEST_REDIS_DB``), so clearing broadly cannot reach a running app.
     """
     redis = await get_redis()
 
@@ -74,6 +142,10 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
         # ARQ stores the queue as a sorted set named exactly after the queue.
         await redis.delete(settings.arq_queue_name)
         async for key in redis.scan_iter(match="arq:*"):
+            await redis.delete(key)
+        # Cached channel bindings outlive a test and would silently redirect a
+        # later test's tenant lookup to the previous tenant.
+        async for key in redis.scan_iter(match="tenant:bind:*"):
             await redis.delete(key)
         async with async_session_factory() as session:
             await session.execute(delete(Message).where(Message.tenant_id == tenant_id))
