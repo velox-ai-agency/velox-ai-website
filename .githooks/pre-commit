@@ -1,0 +1,18 @@
+#!/bin/sh
+# Reject a commit that would add a secret to history.
+#
+# Installed via `git config core.hooksPath .githooks`, so this file is itself
+# version-controlled and every clone gets it. Run `scripts/check_secrets.py`
+# directly to scan on demand.
+set -e
+
+root=$(git rev-parse --show-toplevel)
+
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$root/scripts/check_secrets.py"
+elif [ -x "$root/.venv/bin/python" ]; then
+    "$root/.venv/bin/python" "$root/scripts/check_secrets.py"
+else
+    echo "pre-commit: no python3 found, skipping secret scan" >&2
+    exit 0
+fi
