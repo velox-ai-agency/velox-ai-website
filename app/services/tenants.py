@@ -50,9 +50,15 @@ async def resolve_tenant_id(
 ) -> UUID | None:
     """Resolve which tenant an inbound message belongs to.
 
-    Looks up the channel binding cache first, then falls back to the seeded
-    default tenant. Returns None only if the default tenant is missing, which
-    means the database was never seeded.
+    Looks up the channel binding cache first, then the channel's configured
+    tenant, then falls back to the seeded default tenant. Returns None only if
+    the default tenant is missing, which means the database was never seeded.
+
+    The configured step exists because a Telegram bot token *is* the channel
+    identity — one bot answers for one tenant for its whole life — so resolving
+    it per message through a cache that expires is the wrong shape. The cache
+    is still consulted first, so an operator can rebind a bot without a
+    restart.
 
     Args:
         session: Open database session.
@@ -73,7 +79,39 @@ async def resolve_tenant_id(
                     "tenant.corrupt_binding channel=%s identifier=%s", channel, identifier
                 )
 
+    slug = _configured_channel_slug(channel)
+    if slug:
+        tenant = await get_active_tenant_by_slug(session, slug)
+        if tenant is not None:
+            return tenant.id
+        # A typo here must not swallow messages silently: answer from the
+        # default tenant rather than dropping the message, but say so loudly
+        # enough to be found in the logs.
+        logger.warning(
+            "tenant.configured_slug_unusable channel=%s slug=%s — using the default tenant",
+            channel,
+            slug,
+        )
+
     return await get_default_tenant_id(session)
+
+
+def _configured_channel_slug(channel: str) -> str:
+    """The tenant slug this deployment has pinned a channel to, if any.
+
+    Only Telegram is pinned by configuration. Evolution resolves per instance
+    through the binding cache, because one deployment can serve several
+    WhatsApp numbers while a Telegram bot token is a single identity.
+
+    Args:
+        channel: Messaging channel.
+
+    Returns:
+        A tenant slug, or an empty string when the channel is not pinned.
+    """
+    if channel == "telegram":
+        return settings.telegram_tenant_slug.strip()
+    return ""
 
 
 async def get_default_tenant_id(session: AsyncSession) -> UUID | None:

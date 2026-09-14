@@ -137,6 +137,15 @@ class Settings(BaseSettings):
     telegram_webhook_secret: str = Field(
         default="", description="Telegram webhook secret"
     )
+    telegram_tenant_slug: str = Field(
+        default="",
+        description=(
+            "Tenant this deployment's Telegram bot answers for. A bot is one "
+            "channel identity serving one tenant, so this is configuration "
+            "rather than per-message state. Empty falls back to "
+            "default_tenant_slug."
+        ),
+    )
 
     # Evolution API
     evolution_api_url: str = Field(

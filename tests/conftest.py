@@ -263,6 +263,23 @@ def no_ambient_webhook_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "evolution_webhook_secret", "")
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_channel_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the suite as if no channel were pinned to a tenant.
+
+    ``telegram_tenant_slug`` names the tenant this deployment's bot answers
+    for, and it is set in ``.env`` — which the suite loads. Left in place, every
+    Telegram test would resolve to that **live** tenant: the assertions would
+    fail, and worse, the buffers they write would land in the running bot's
+    Redis keyspace. The same reasoning as the secrets above, with a sharper
+    failure mode than a rejected webhook.
+
+    ``tests/test_tenant_resolution.py`` sets the value itself; nothing else
+    should depend on it.
+    """
+    monkeypatch.setattr(settings, "telegram_tenant_slug", "")
+
+
 async def run_worker_once() -> None:
     """Run the ARQ worker in burst mode until the queue is drained."""
     from arq.worker import Worker
