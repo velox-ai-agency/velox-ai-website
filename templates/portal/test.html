@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('test.title') }}</h1>
+</div>
+<p class="intro">{{ t('test.intro') }}</p>
+
+<form action="/portal/test" method="post" class="test-form">
+  <textarea name="question" rows="3" required
+            placeholder="{{ t('test.placeholder') }}">{{ question }}</textarea>
+  <div class="form-actions">
+    <button type="submit" class="button primary">{{ t('test.ask') }}</button>
+  </div>
+</form>
+
+{% if error %}
+<div class="flash error">{{ t(error) }}</div>
+{% endif %}
+
+{% if answer is not none %}
+<div class="answer-card">
+  <div class="bubble bot">{{ answer }}</div>
+  {% if sources %}
+  <p class="muted small">{{ t('test.sources') }}</p>
+  <ul class="source-list">
+    {% for source in sources %}<li>{{ source }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted small">{{ t('test.no_sources') }}</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

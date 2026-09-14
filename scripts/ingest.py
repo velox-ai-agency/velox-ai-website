@@ -138,14 +138,15 @@ async def main() -> int:
 
     from app.core.config import settings
     from app.core.database import async_session_factory, init_db
+    from app.models.document import Document
     from app.models.knowledge_base import KnowledgeBase
     from app.models.tenant import Tenant
     from app.services.rag import (
         chunk_text,
         discover_documents,
         document_title,
-        ingest_document,
     )
+    from app.services.documents import save_document
     from app.services.tenants import (
         get_or_create_default_tenant,
         get_or_create_tenant,
@@ -222,7 +223,28 @@ async def main() -> int:
             text = _read(path)
             title = document_title(path, text)
             async with async_session_factory() as session:
-                chunks = await ingest_document(session, tenant_id, title, text)
+                # save_document writes the documents row (the source of truth
+                # the portal edits) and rebuilds this title's chunks, so the
+                # CLI import and the portal converge on one copy of each
+                # document instead of two that drift.
+                await save_document(
+                    session,
+                    tenant_id,
+                    title,
+                    text,
+                    status="published",
+                    source="ingest",
+                )
+                chunks = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(KnowledgeBase)
+                        .where(
+                            KnowledgeBase.tenant_id == tenant_id,
+                            KnowledgeBase.title == title,
+                        )
+                    )
+                ).scalar_one()
         except Exception as exc:
             # Reported and carried on: one bad document should not stop the
             # rest, but it must not pass silently either. Catching here rather
@@ -233,21 +255,32 @@ async def main() -> int:
             print(f"  FAILED {path.name}: {type(exc).__name__}: {exc}")
             continue
         if not chunks:
-            # ingest_document returns before its delete when a document is
-            # blank, so the previous version of this title survives untouched.
-            # Not counting it as seen makes that show up as stale below, which
-            # is the honest reading: this file no longer feeds its title, and
-            # the content still in the database came from an older version.
+            # A blank document saves no chunks, so the previous version of
+            # this title survives in the index. Not counting it as seen makes
+            # that show up as stale below, which is the honest reading: this
+            # file no longer feeds its title, and the content still in the
+            # database came from an older version.
             print(f"  {path.name:<28} {title[:40]:<42}   0 chunks (blank — ignored)")
             continue
         seen_titles.add(title)
         print(f"  {path.name:<28} {title[:40]:<42} {chunks:>3} chunks")
 
-    # Titles this tenant holds that the run did not touch. After a heading is
-    # renamed the old title keeps its chunks, and those stale rows compete for
-    # the same retrieval slots as the document that replaced them.
+    # Titles this tenant holds that the run did not touch — in the documents
+    # table (what the portal edits) or the chunk index (what the bot reads;
+    # rows ingested before the documents table existed live only here). After
+    # a heading is renamed the old title keeps competing for the same
+    # retrieval slots as the document that replaced it.
     async with async_session_factory() as session:
-        stored = (
+        stored_doc_titles = set(
+            (
+                await session.execute(
+                    select(Document.title).where(Document.tenant_id == tenant_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        stored_chunk_titles = set(
             (
                 await session.execute(
                     select(KnowledgeBase.title)
@@ -258,7 +291,7 @@ async def main() -> int:
             .scalars()
             .all()
         )
-    stale = sorted(set(stored) - seen_titles)
+    stale = sorted((stored_doc_titles | stored_chunk_titles) - seen_titles)
 
     if stale:
         print(f"\n{len(stale)} document(s) in this tenant were not part of this run:")
@@ -266,6 +299,12 @@ async def main() -> int:
             print(f"  - {title}")
         if args.prune:
             async with async_session_factory() as session:
+                await session.execute(
+                    delete(Document).where(
+                        Document.tenant_id == tenant_id,
+                        Document.title.in_(stale),
+                    )
+                )
                 await session.execute(
                     delete(KnowledgeBase).where(
                         KnowledgeBase.tenant_id == tenant_id,

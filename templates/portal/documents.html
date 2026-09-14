@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('documents.title') }}</h1>
+  <a class="button primary" href="/portal/documents/new">{{ t('documents.new') }}</a>
+</div>
+<p class="intro">{{ t('documents.intro') }}</p>
+
+{% if upload_error_key is defined and upload_error_key %}
+<div class="flash error">{{ t(upload_error_key) }}</div>
+{% endif %}
+
+<section class="card upload-card">
+  <h2>{{ t('upload.title') }}</h2>
+  <p class="muted">{{ t('upload.intro') }}</p>
+  <form action="/portal/upload" method="post" enctype="multipart/form-data" class="upload-form">
+    <input type="file" name="file" required accept=".pdf,.docx,.xlsx,.csv,.txt,.md">
+    <button type="submit" class="button">{{ t('common.save') }}</button>
+  </form>
+  <p class="muted small">{{ t('upload.types') }}</p>
+  <p class="muted small pdf-warning">{{ t('upload.pdf_warning') }}</p>
+</section>
+
+{% if documents %}
+<ul class="doc-list">
+  {% for document in documents %}
+  <li class="doc-item">
+    <a class="doc-link" href="/portal/documents/{{ document.id }}">
+      <span class="doc-title">{{ document.title }}</span>
+      <span class="badge {{ 'draft' if document.status == 'draft' else 'published' }}">
+        {{ t('documents.status.' + ('draft' if document.status == 'draft' else 'published')) }}
+      </span>
+    </a>
+    <span class="doc-meta">{{ document.updated_at.strftime('%Y-%m-%d %H:%M') }}</span>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="empty">{{ t('documents.empty') }}</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,429 @@
+/* Velox customer portal.
+ *
+ * One stylesheet serves Arabic (RTL) and English (LTR): every spacing and
+ * alignment rule uses logical properties (inline-start/inline-end), so
+ * direction comes from <html dir="…"> alone. No second template set, no
+ * duplicated CSS.
+ *
+ * System font stacks only: the portal is served from the VPS itself and must
+ * not depend on a third-party font CDN, and Arabic renders well in the
+ * platform's default Arabic face on every OS the owner is likely to use.
+ */
+
+:root {
+  --ground: #f6f5f2;
+  --surface: #ffffff;
+  --ink: #22271f;
+  --muted: #6b7166;
+  --line: #e2e0da;
+  --accent: #1f6e43;
+  --accent-ink: #ffffff;
+  --danger: #a33d2f;
+  --notice-bg: #f2ede0;
+  --error-bg: #f6e4e0;
+  --radius: 10px;
+  --font: system-ui, -apple-system, "Segoe UI", "Noto Sans Arabic", "Tahoma", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+/* --- Header --- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.brand-name {
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.nav {
+  display: flex;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.nav-link {
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  text-decoration: none;
+  color: var(--ink);
+}
+
+.nav-link:hover { background: var(--ground); }
+
+.nav-link.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.lang-toggle {
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  text-decoration: none;
+  color: var(--ink);
+  font-size: 0.9rem;
+}
+
+/* --- Layout --- */
+
+.container {
+  max-width: 880px;
+  margin-inline: auto;
+  padding: 1.25rem 1rem 3rem;
+}
+
+.center-page {
+  min-height: 80vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+h1 { font-size: 1.4rem; margin: 0; }
+h2 { font-size: 1.1rem; margin: 0 0 0.5rem; }
+
+.intro { color: var(--muted); margin-top: 0; }
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+.empty { color: var(--muted); padding: 2rem 0; text-align: center; }
+
+/* --- Cards and flashes --- */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1rem 1.25rem;
+  margin: 1rem 0;
+}
+
+.invalid-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 2rem 2.5rem;
+  max-width: 26rem;
+  text-align: center;
+}
+
+.flash {
+  border-radius: var(--radius);
+  padding: 0.75rem 1rem;
+  margin: 0.75rem 0;
+}
+
+.flash.notice { background: var(--notice-bg); }
+.flash.error { background: var(--error-bg); }
+
+/* --- Forms --- */
+
+form.editor-form, form.settings-form, form.test-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.field-label {
+  font-weight: 600;
+  margin-top: 0.75rem;
+}
+
+input[type="text"], textarea, select {
+  font-family: var(--font);
+  font-size: 1rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  width: 100%;
+}
+
+textarea { resize: vertical; }
+
+input:focus-visible, textarea:focus-visible, select:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.form-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.75rem;
+}
+
+.inline-form { display: inline-block; margin-top: 1rem; }
+
+/* --- Buttons --- */
+
+.button {
+  display: inline-block;
+  font-family: var(--font);
+  font-size: 0.95rem;
+  padding: 0.5rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.button:hover { background: var(--ground); }
+
+.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.button.primary:hover { filter: brightness(1.1); }
+
+.button.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.button.small { font-size: 0.85rem; padding: 0.3rem 0.7rem; }
+
+/* --- Documents list --- */
+
+.doc-list {
+  list-style: none;
+  margin: 1rem 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.doc-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 0.6rem 1rem;
+}
+
+.doc-link {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  text-decoration: none;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+}
+
+.doc-link:hover .doc-title { text-decoration: underline; }
+
+.doc-title {
+  overflow-wrap: anywhere;
+}
+
+.doc-meta {
+  color: var(--muted);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.badge {
+  font-size: 0.75rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.badge.published { background: #e2efe7; color: #1f5c3c; }
+.badge.draft { background: #f2ede0; color: #7a6320; }
+
+/* --- Upload --- */
+
+.upload-form {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.75rem 0;
+}
+
+.pdf-warning { color: #7a6320; }
+
+/* --- Test box --- */
+
+.answer-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1rem 1.25rem;
+  margin-top: 1.25rem;
+}
+
+.source-list {
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1.25rem;
+  color: var(--muted);
+}
+
+/* --- Conversation bubbles --- */
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 1rem;
+}
+
+.bubble {
+  max-width: 78%;
+  border-radius: var(--radius);
+  padding: 0.6rem 0.9rem;
+}
+
+.bubble.bot {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  align-self: flex-start;
+}
+
+.bubble.customer {
+  background: #e2efe7;
+  align-self: flex-end;
+}
+
+.bubble-role {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-bottom: 0.2rem;
+}
+
+.bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* --- Tables --- */
+
+.table-wrap { overflow-x: auto; }
+
+.list-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.list-table th, .list-table td {
+  text-align: start;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.list-table th {
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.list-table tr:last-child td { border-bottom: none; }
+
+.peer-cell .masked { font-variant-numeric: tabular-nums; }
+
+/* --- Pagination --- */
+
+.pagination {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.page-indicator { color: var(--muted); font-size: 0.9rem; }
+
+/* --- Admin panel --- */
+
+/* The panel is three stacked blocks rather than a dashboard grid: each one
+   answers a different question, and reading them in order is the point. */
+.admin-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+  margin-top: 1.25rem;
+}
+
+.admin-panel h2 {
+  font-size: 1.05rem;
+  margin: 0 0 0.25rem;
+}
+
+/* Shown under a panel heading to say what the panel does and does not
+   contain. Quieter than .intro, which introduces the page as a whole. */
+.hint {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0 0 0.75rem;
+}
+
+.admin-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  /* The global input rule sets width:100%, which would stretch a checkbox
+     across the row; it targets text/textarea/select, so this only has to
+     undo the flex stretch. */
+  width: auto;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+/* Carries both progress and failure for the add form, in place, so the owner
+   never has to guess whether a slow publish is still working. */
+.form-status {
+  color: var(--muted);
+  font-size: 0.9rem;
+  align-self: center;
+}

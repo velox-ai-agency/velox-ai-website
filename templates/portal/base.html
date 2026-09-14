@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ t('app.title') }}</title>
+  <link rel="stylesheet" href="/static/portal.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-name">{{ tenant_name }}</span>
+  </div>
+  <nav class="nav" aria-label="portal">
+    <a href="/portal/documents"
+       class="nav-link{{ ' active' if active_nav == 'documents' }}">{{ t('nav.documents') }}</a>
+    <a href="/portal/test"
+       class="nav-link{{ ' active' if active_nav == 'test' }}">{{ t('nav.test') }}</a>
+    <a href="/portal/settings"
+       class="nav-link{{ ' active' if active_nav == 'settings' }}">{{ t('nav.settings') }}</a>
+    <a href="/portal/conversations"
+       class="nav-link{{ ' active' if active_nav == 'conversations' }}">{{ t('nav.conversations') }}</a>
+    <a href="/admin"
+       class="nav-link{{ ' active' if active_nav == 'admin' }}">{{ t('nav.admin') }}</a>
+  </nav>
+  <a class="lang-toggle"
+     href="{{ request.url.include_query_params(lang='en' if lang == 'ar' else 'ar') }}">
+    {{ t('language.toggle') }}
+  </a>
+</header>
+<main class="container">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('conversations.customer') }}: <span class="masked">{{ masked_peer }}</span></h1>
+  <a class="button" href="/portal/conversations">{{ t('conversations.back_list') }}</a>
+</div>
+<p class="muted small">{{ conversation.channel }} · {{ conversation.updated_at.strftime('%Y-%m-%d %H:%M') }}</p>
+
+{% if older_page %}
+<p><a class="button small" href="/portal/conversations/{{ conversation.id }}?page={{ older_page }}">
+  {{ t('conversations.older') }}
+</a></p>
+{% endif %}
+
+<div class="thread">
+  {% for message in messages %}
+  <div class="bubble {{ 'customer' if message.role == 'user' else 'bot' }}">
+    <div class="bubble-role">{{ t('conversations.role.' + ('user' if message.role == 'user' else 'assistant')) }}</div>
+    <div class="bubble-text">{{ message.content }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

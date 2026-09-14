@@ -35,3 +35,29 @@ Row-level `tenant_id` filtering across all tables.
 - Use async/await everywhere
 - Pydantic v2 for all schemas
 - SQLAlchemy 2.0 async patterns
+
+## Velox Product & Demo Standards (from Hisham, 2026-09-14 — MANDATORY)
+
+### Two-layer model
+- Cloudflare demos = the SHOWCASE layer the client browses.
+- The REAL PRODUCT = the wired system: web chat + WhatsApp + Telegram + admin panel, ALL connected to this backend — demonstrated LIVE in client meetings as "the final product".
+
+### Every client demo delivers 4 working pieces
+1. Web chat widget connected to the REAL brain (this backend tenant chat API) — real AI replies. A scripted chat is allowed ONLY as an instant-offline fallback, clearly labeled, never as the only mode.
+2. WhatsApp CTA (wa.me) — same brain via Evolution API.
+3. Telegram CTA (t.me) — same brain via the Telegram channel.
+4. Admin panel — real page wired to the API: recent conversations, knowledge files, add/edit knowledge.
+
+### Tenants
+- Demo tenants in the knowledge DB: demo-clinic, demo-coffee, demo-oud.
+- Every demo site maps to exactly one tenant id; the widget sends it with every message.
+
+### Quality bar
+- Arabic-first RTL UI, Egyptian dialect replies, optional English toggle.
+- Reference design: https://velox-re-template.pages.dev
+- No firewall/port exposure changes without explicit approval from Hisham.
+
+### Deploy
+- Wrangler is pre-authenticated on this server — do NOT run wrangler login.
+- Deploy: PATH=$HOME/.hermes/node/bin:$PATH npx -y wrangler@latest pages deploy <dir> --project-name=<name>
+- Commit the demo source after every successful deploy.

@@ -61,8 +61,10 @@ from app.core.database import async_session_factory, init_db  # noqa: E402
 from app.core.redis import close_redis, get_redis  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.conversation import Conversation  # noqa: E402
+from app.models.document import Document  # noqa: E402
 from app.models.knowledge_base import KnowledgeBase  # noqa: E402
 from app.models.message import Message  # noqa: E402
+from app.models.tenant import Tenant  # noqa: E402
 from app.services.llm import CompletionResult  # noqa: E402
 from app.services.tenants import get_or_create_default_tenant  # noqa: E402
 
@@ -126,6 +128,55 @@ async def client(tenant_id: UUID) -> AsyncIterator[AsyncClient]:
         yield http_client
 
 
+# Portal links are signed with the application secret. The suite signs with a
+# fixed 32+ character value so issuing never refuses, applied by monkeypatch so
+# it never outlives a test.
+TEST_PORTAL_SECRET = "pytest-portal-secret-0123456789abcdef"
+
+
+@pytest.fixture
+async def portal_token(
+    tenant_id: UUID, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[str]:
+    """A valid signed portal token for the test tenant."""
+    from app.models.tenant import Tenant
+    from app.portal.tokens import ensure_portal_salt, issue_token
+
+    monkeypatch.setattr(settings, "secret_key", TEST_PORTAL_SECRET)
+    async with async_session_factory() as session:
+        tenant = await session.get(Tenant, tenant_id)
+        assert tenant is not None
+        salt = await ensure_portal_salt(session, tenant)
+    yield issue_token(tenant_id, salt)
+
+
+@pytest.fixture
+async def other_tenant(tenant_id: UUID) -> AsyncIterator[tuple[UUID, str]]:
+    """A second tenant with its own portal salt, for isolation tests.
+
+    Yields ``(tenant_id, portal_salt)``. Tenant A's token must not be able to
+    read, edit or even confirm the existence of this tenant's data — deleting
+    the tenant row cascades to everything it owns, so cleanup is one delete.
+    """
+    from app.models.tenant import Tenant
+    from app.portal.tokens import ensure_portal_salt
+    from app.services.tenants import get_or_create_tenant
+
+    async with async_session_factory() as session:
+        tenant = await get_or_create_tenant(
+            session, "pytest-other-tenant", name="Tenant B"
+        )
+        await session.commit()
+        tenant_id_b = tenant.id
+        salt = await ensure_portal_salt(session, tenant)
+    yield tenant_id_b, salt
+    async with async_session_factory() as session:
+        tenant_b = await session.get(Tenant, tenant_id_b)
+        if tenant_b is not None:
+            await session.delete(tenant_b)
+            await session.commit()
+
+
 @pytest.fixture(autouse=True)
 async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
     """Remove this tenant's buffered messages and rows before and after a test.
@@ -152,10 +203,31 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
         # later test's tenant lookup to the previous tenant.
         async for key in redis.scan_iter(match="tenant:bind:*"):
             await redis.delete(key)
+        # Portal test-box rate-limit counters outlive a test and would make a
+        # later test's first question look like the budget is already spent.
+        async for key in redis.scan_iter(match="portal:*"):
+            await redis.delete(key)
         async with async_session_factory() as session:
+            # Portal tests mutate the tenant row itself — name, dialect,
+            # portal_salt (a rotation test), is_active (a deactivation test) —
+            # and those commits outlive the test. Without this reset every
+            # later test inherits a rotated salt or a deactivated tenant and
+            # fails with an order-dependent 403 that points nowhere.
+            tenant = await session.get(Tenant, tenant_id)
+            if tenant is not None:
+                tenant.name = "Default Workspace"
+                tenant.dialect = "egyptian"
+                tenant.portal_salt = ""
+                tenant.is_active = True
             await session.execute(delete(Message).where(Message.tenant_id == tenant_id))
             await session.execute(
                 delete(Conversation).where(Conversation.tenant_id == tenant_id)
+            )
+            # Documents outlive a conversation too: a leftover draft or
+            # published row would be edited by the next test's portal request
+            # or feed its retrieval prompt.
+            await session.execute(
+                delete(Document).where(Document.tenant_id == tenant_id)
             )
             # Knowledge outlives a conversation: a leftover chunk would be
             # retrieved by the next test's reply and silently change its prompt.

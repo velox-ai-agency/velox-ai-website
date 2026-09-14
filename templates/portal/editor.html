@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>
+    {% if document %}{{ document.title }}{% else %}{{ t('documents.new') }}{% endif %}
+  </h1>
+  <a class="button" href="/portal/documents">{{ t('common.back') }}</a>
+</div>
+
+{% if document and document.status == 'draft' %}
+<div class="flash notice">{{ t('documents.draft_banner') }}</div>
+{% endif %}
+
+{% if error %}
+<div class="flash error">{{ error }}</div>
+{% endif %}
+
+<form action="/portal/documents/save" method="post" class="editor-form">
+  {% if document %}
+  <input type="hidden" name="document_id" value="{{ document.id }}">
+  {% endif %}
+
+  <label class="field-label" for="title">{{ t('documents.title_label') }}</label>
+  <input type="text" id="title" name="title" required maxlength="255"
+         value="{{ draft_title }}">
+
+  <label class="field-label" for="content">{{ t('documents.content_label') }}</label>
+  <textarea id="content" name="content" required rows="18">{{ draft_content }}</textarea>
+
+  {% if document and document.status == 'draft' %}
+  <p class="muted small">{{ t('documents.publish_hint') }}</p>
+  {% endif %}
+
+  <div class="form-actions">
+    <button type="submit" name="action" value="save" class="button">{{ t('common.save') }}</button>
+    <button type="submit" name="action" value="publish" class="button primary">{{ t('common.publish') }}</button>
+  </div>
+</form>
+
+{% if document %}
+<form action="/portal/documents/{{ document.id }}/delete" method="post"
+      class="inline-form" onsubmit="return confirm('{{ t('common.confirm_delete') }}')">
+  <button type="submit" class="button danger">{{ t('common.delete') }}</button>
+</form>
+{% endif %}
+{% endblock %}

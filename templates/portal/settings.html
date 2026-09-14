@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('settings.title') }}</h1>
+</div>
+<p class="intro">{{ t('settings.intro') }}</p>
+
+{% if saved %}
+<div class="flash notice">{{ t('settings.saved') }}</div>
+{% endif %}
+
+<form action="/portal/settings" method="post" class="settings-form">
+  <label class="field-label" for="name">{{ t('settings.name_label') }}</label>
+  <input type="text" id="name" name="name" required maxlength="255"
+         value="{{ current_name }}">
+
+  <label class="field-label" for="dialect">{{ t('settings.dialect_label') }}</label>
+  <select id="dialect" name="dialect">
+    <option value="egyptian"{{ ' selected' if current_dialect == 'egyptian' }}>{{ t('settings.dialect.egyptian') }}</option>
+    <option value="gulf"{{ ' selected' if current_dialect == 'gulf' }}>{{ t('settings.dialect.gulf') }}</option>
+  </select>
+
+  <div class="form-actions">
+    <button type="submit" class="button primary">{{ t('common.save') }}</button>
+  </div>
+</form>
+{% endblock %}

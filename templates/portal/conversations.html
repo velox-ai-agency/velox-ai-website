@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('conversations.title') }}</h1>
+</div>
+<p class="intro">{{ t('conversations.intro') }}</p>
+
+{% if rows %}
+<div class="table-wrap">
+  <table class="list-table">
+    <thead>
+      <tr>
+        <th>{{ t('conversations.customer') }}</th>
+        <th>{{ t('conversations.channel') }}</th>
+        <th>{{ t('conversations.last_activity') }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="peer-cell">
+          <span class="masked">{{ row.masked_peer }}</span>
+        </td>
+        <td>{{ row.conversation.channel }}</td>
+        <td>{{ row.conversation.updated_at.strftime('%Y-%m-%d %H:%M') }}</td>
+        <td class="actions-cell">
+          <a class="button small" href="/portal/conversations/{{ row.conversation.id }}">
+            {{ t('conversations.view') }}
+          </a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="pagination">
+  {% if page > 1 %}
+  <a class="button" href="/portal/conversations?page={{ page - 1 }}">{{ t('pagination.prev') }}</a>
+  {% endif %}
+  <span class="page-indicator">{{ page }} / {{ total_pages }}</span>
+  {% if page < total_pages %}
+  <a class="button" href="/portal/conversations?page={{ page + 1 }}">{{ t('pagination.next') }}</a>
+  {% endif %}
+</div>
+{% else %}
+<p class="empty">{{ t('conversations.empty') }}</p>
+{% endif %}
+{% endblock %}

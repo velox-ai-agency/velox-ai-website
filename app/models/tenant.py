@@ -32,6 +32,17 @@ class Tenant(Base):
         comment="Subscription tier: free, pro, or enterprise"
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    portal_salt: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="",
+        server_default="",
+        comment="Revocation key for the owner's portal link. The link's "
+        "signature covers this value, so rotating it invalidates every link "
+        "ever issued for the tenant — that, not expiry, is the primary "
+        "control, because the owner bookmarks the link. Empty means issue one "
+        "on first use.",
+    )
     embedding_model: Mapped[str] = mapped_column(
         String(100),
         nullable=False,

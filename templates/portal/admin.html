@@ -1,0 +1,242 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('admin.title') }}</h1>
+</div>
+<p class="intro">{{ t('admin.intro') }}</p>
+
+{# Language strings the script needs. Passed as data attributes rather than
+   interpolated into the script body, so nothing here can break out of a
+   string literal. #}
+<div id="admin"
+     data-msg-added="{{ t('admin.added') }}"
+     data-msg-error="{{ t('common.error') }}"
+     data-msg-saving="{{ t('common.saving') }}"
+     data-msg-empty-conversations="{{ t('admin.conversations_empty') }}"
+     data-msg-empty-documents="{{ t('admin.documents_empty') }}"
+     data-msg-peer="{{ t('admin.col_peer') }}"
+     data-msg-channel="{{ t('admin.col_channel') }}"
+     data-msg-status="{{ t('admin.col_status') }}"
+     data-msg-updated="{{ t('admin.col_updated') }}"
+     data-msg-file="{{ t('admin.col_file') }}"
+     data-msg-source="{{ t('admin.col_source') }}">
+
+  <section class="admin-panel">
+    <h2>{{ t('admin.conversations_title') }}</h2>
+    <p class="hint">{{ t('admin.conversations_hint') }}</p>
+    <div id="conversations-body" class="table-wrap">
+      <p class="empty">{{ t('common.loading') }}</p>
+    </div>
+  </section>
+
+  <section class="admin-panel">
+    <h2>{{ t('admin.documents_title') }}</h2>
+    <div id="documents-body" class="table-wrap">
+      <p class="empty">{{ t('common.loading') }}</p>
+    </div>
+  </section>
+
+  <section class="admin-panel">
+    <h2>{{ t('admin.add_title') }}</h2>
+    <p class="hint">{{ t('admin.add_hint') }}</p>
+    <form id="add-form" class="admin-form">
+      <label class="field-label" for="doc-title">{{ t('admin.field_title') }}</label>
+      <input id="doc-title" name="title" type="text" maxlength="255" required>
+
+      <label class="field-label" for="doc-content">{{ t('admin.field_content') }}</label>
+      <textarea id="doc-content" name="content" rows="7" required></textarea>
+
+      <label class="checkbox-row">
+        <input id="doc-publish" name="publish" type="checkbox" checked>
+        {{ t('admin.field_publish') }}
+      </label>
+
+      <div class="form-actions">
+        <button class="button" type="submit">{{ t('admin.add_submit') }}</button>
+        <span id="add-status" class="form-status" role="status" aria-live="polite"></span>
+      </div>
+    </form>
+  </section>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var root = document.getElementById("admin");
+  var msg = {
+    added: root.dataset.msgAdded,
+    error: root.dataset.msgError,
+    saving: root.dataset.msgSaving,
+    emptyConversations: root.dataset.msgEmptyConversations,
+    emptyDocuments: root.dataset.msgEmptyDocuments
+  };
+
+  // Every cell is written with textContent, never innerHTML. Document titles
+  // and message previews are customer-authored text, and this page renders
+  // them back — building that with innerHTML is a stored-XSS hole. Jinja
+  // autoescaping covers the server-rendered half; this covers the half that
+  // arrives as JSON.
+  function cell(row, text, className) {
+    var td = document.createElement("td");
+    if (className) { td.className = className; }
+    td.textContent = text;
+    row.appendChild(td);
+    return td;
+  }
+
+  function emptyRow(body, message, columns) {
+    body.textContent = "";
+    var p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = message;
+    body.appendChild(p);
+  }
+
+  function showError(body, message) {
+    body.textContent = "";
+    var p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = message;
+    body.appendChild(p);
+  }
+
+  function table(headers) {
+    var wrap = document.createElement("table");
+    wrap.className = "list-table";
+    var thead = document.createElement("thead");
+    var headRow = document.createElement("tr");
+    headers.forEach(function (label) {
+      var th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    wrap.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    wrap.appendChild(tbody);
+    return { table: wrap, tbody: tbody };
+  }
+
+  function shortDate(iso) {
+    // The API sends ISO-8601; the date and time are all this table needs.
+    return iso ? iso.slice(0, 16).replace("T", " ") : "";
+  }
+
+  function loadConversations() {
+    var body = document.getElementById("conversations-body");
+    fetch("/admin/api/conversations", { headers: { "Accept": "application/json" } })
+      .then(function (response) {
+        if (!response.ok) { throw new Error(String(response.status)); }
+        return response.json();
+      })
+      .then(function (data) {
+        if (!data.conversations.length) {
+          return emptyRow(body, msg.emptyConversations, 4);
+        }
+        var built = table([
+          root.dataset.msgPeer || "Customer",
+          root.dataset.msgChannel || "Channel",
+          root.dataset.msgStatus || "Status",
+          root.dataset.msgUpdated || "Last activity"
+        ]);
+        data.conversations.forEach(function (conversation) {
+          var tr = document.createElement("tr");
+          cell(tr, conversation.peer, "peer-cell");
+          cell(tr, conversation.channel);
+          cell(tr, conversation.status);
+          cell(tr, shortDate(conversation.updated_at));
+          built.tbody.appendChild(tr);
+        });
+        body.textContent = "";
+        body.appendChild(built.table);
+      })
+      .catch(function () {
+        // A failed load here is most often an expired link, which the API
+        // answers with an HTML page rather than JSON. Saying so beats an
+        // empty table that looks like a tenant with no conversations.
+        showError(body, msg.error);
+      });
+  }
+
+  function loadDocuments() {
+    var body = document.getElementById("documents-body");
+    fetch("/admin/api/documents", { headers: { "Accept": "application/json" } })
+      .then(function (response) {
+        if (!response.ok) { throw new Error(String(response.status)); }
+        return response.json();
+      })
+      .then(function (data) {
+        if (!data.documents.length) {
+          return emptyRow(body, msg.emptyDocuments, 4);
+        }
+        var built = table([
+          root.dataset.msgFile || "File",
+          root.dataset.msgStatus || "Status",
+          root.dataset.msgSource || "Source",
+          root.dataset.msgUpdated || "Last activity"
+        ]);
+        data.documents.forEach(function (document_) {
+          var tr = document.createElement("tr");
+          cell(tr, document_.title);
+          cell(tr, document_.status);
+          cell(tr, document_.source);
+          cell(tr, shortDate(document_.updated_at));
+          built.tbody.appendChild(tr);
+        });
+        body.textContent = "";
+        body.appendChild(built.table);
+      })
+      .catch(function () {
+        showError(body, msg.error);
+      });
+  }
+
+  document.getElementById("add-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var status = document.getElementById("add-status");
+    var button = event.target.querySelector("button[type=submit]");
+    status.textContent = msg.saving;
+    button.disabled = true;
+
+    fetch("/admin/api/documents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({
+        title: document.getElementById("doc-title").value,
+        content: document.getElementById("doc-content").value,
+        publish: document.getElementById("doc-publish").checked
+      })
+    })
+      .then(function (response) {
+        // The API distinguishes a duplicate title (409) and an indexing
+        // failure (502) from a bad request. Passing its own detail through
+        // tells the owner which of those happened; a generic "error" would
+        // send them to retype a document that was in fact saved.
+        return response.json().then(function (payload) {
+          return { ok: response.ok, payload: payload };
+        });
+      })
+      .then(function (result) {
+        if (!result.ok) {
+          throw new Error(result.payload && result.payload.detail
+            ? result.payload.detail
+            : msg.error);
+        }
+        status.textContent = msg.added;
+        document.getElementById("add-form").reset();
+        loadDocuments();
+      })
+      .catch(function (error) {
+        status.textContent = error.message || msg.error;
+      })
+      .then(function () {
+        button.disabled = false;
+      });
+  });
+
+  loadConversations();
+  loadDocuments();
+})();
+</script>
+{% endblock %}
