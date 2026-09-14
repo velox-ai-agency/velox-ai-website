@@ -1,0 +1,607 @@
+/* Velox AI — restaurant bot demo.
+ *
+ * Follows the customer portal's conventions: one stylesheet serves Arabic
+ * (RTL) and English (LTR) because every spacing, alignment and radius rule
+ * uses logical properties, so direction comes from <html dir="…"> alone.
+ * System font stacks only — the page is served from Workers and must not
+ * depend on a third-party font CDN.
+ */
+
+:root {
+  --ground: #f6f5f2;
+  --surface: #ffffff;
+  --ink: #22271f;
+  --muted: #6b7166;
+  --line: #e2e0da;
+  --accent: #1f6e43;
+  --accent-ink: #ffffff;
+  --accent-soft: #e9f2ec;
+
+  --chat-bg: #efeae2;
+  --bubble-bot: #ffffff;
+  --bubble-user: #d9fdd3;
+  --chat-meta: #667781;
+
+  --radius: 10px;
+  --radius-lg: 18px;
+  --shadow: 0 1px 2px rgba(34, 39, 31, .05), 0 8px 24px rgba(34, 39, 31, .06);
+  --font: system-ui, -apple-system, "Segoe UI", "Noto Sans Arabic", "Tahoma", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1, h2, h3, p, ul, ol { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+
+/* --- Top bar --- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1.25rem;
+  background: var(--surface);
+  border-block-end: 1px solid var(--line);
+}
+
+.brand { display: flex; align-items: center; gap: 0.6rem; }
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  inline-size: 30px;
+  block-size: 30px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.brand-name { font-weight: 700; font-size: 1.05rem; }
+
+.topbar-end { display: flex; align-items: center; gap: 0.75rem; }
+
+.demo-tag {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+}
+
+.lang-toggle {
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.35rem 0.9rem;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.lang-toggle:hover { background: var(--ground); border-color: var(--muted); }
+.lang-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Page shell --- */
+
+.page {
+  max-inline-size: 1080px;
+  margin-inline: auto;
+  padding: 2rem 1.25rem 3rem;
+}
+
+/* --- Hero --- */
+
+.hero { max-inline-size: 720px; margin-block-end: 2.5rem; }
+
+.eyebrow {
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  margin-block-end: 0.6rem;
+}
+
+.hero h1 {
+  font-size: clamp(1.6rem, 4.2vw, 2.4rem);
+  line-height: 1.3;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.lede {
+  margin-block-start: 0.9rem;
+  color: var(--muted);
+  font-size: 1.02rem;
+}
+
+/* --- Demo grid --- */
+
+.demo-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
+  gap: 2rem;
+  align-items: start;
+}
+
+/* --- Phone --- */
+
+.phone-wrap { position: sticky; top: 1.5rem; }
+
+.phone {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 28px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  block-size: 640px;
+}
+
+.phone-notch {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline: 0;
+  margin-inline: auto;
+  inline-size: 104px;
+  block-size: 5px;
+  border-radius: 999px;
+  background: var(--line);
+  z-index: 3;
+}
+
+/* --- Chat header --- */
+
+.chat-head {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 1.35rem 1rem 0.8rem;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  inline-size: 42px;
+  block-size: 42px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.18);
+  font-size: 1.25rem;
+  flex: none;
+}
+
+.chat-head-info { min-inline-size: 0; }
+
+.chat-title { font-size: 1rem; font-weight: 700; }
+
+.chat-status {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  opacity: 0.85;
+}
+
+.dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: #7ee2a8;
+  flex: none;
+}
+
+/* --- Chat log --- */
+
+.chat-log {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 1rem 0.85rem;
+  background: var(--chat-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  scrollbar-width: thin;
+}
+
+.msg { display: flex; }
+.msg.bot { justify-content: flex-start; }
+.msg.user { justify-content: flex-end; }
+
+.bubble {
+  max-inline-size: 85%;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius-lg);
+  font-size: 0.9rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-shadow: 0 1px 1px rgba(34, 39, 31, .08);
+}
+
+.msg.bot .bubble {
+  background: var(--bubble-bot);
+  border-start-start-radius: 5px;
+}
+
+.msg.user .bubble {
+  background: var(--bubble-user);
+  border-start-end-radius: 5px;
+}
+
+.bubble .time {
+  display: block;
+  margin-block-start: 0.25rem;
+  font-size: 0.68rem;
+  color: var(--chat-meta);
+  text-align: end;
+}
+
+.bubble b { font-weight: 700; }
+
+/* Voice note bubble */
+
+.voice {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-inline-size: 170px;
+}
+
+.voice-play {
+  display: grid;
+  place-items: center;
+  inline-size: 30px;
+  block-size: 30px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.7rem;
+  flex: none;
+}
+
+.wave { display: flex; align-items: center; gap: 2px; block-size: 22px; flex: 1; }
+
+.wave i {
+  display: block;
+  inline-size: 3px;
+  border-radius: 2px;
+  background: var(--chat-meta);
+  opacity: 0.55;
+}
+
+.voice-len { font-size: 0.72rem; color: var(--chat-meta); flex: none; }
+
+/* Typing indicator */
+
+.typing { display: flex; gap: 4px; padding: 0.25rem 0.15rem; }
+
+.typing i {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--chat-meta);
+  opacity: 0.6;
+  animation: bounce 1.3s infinite;
+}
+
+.typing i:nth-child(2) { animation-delay: 0.18s; }
+.typing i:nth-child(3) { animation-delay: 0.36s; }
+
+@keyframes bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.45; }
+  30% { transform: translateY(-5px); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typing i { animation: none; }
+}
+
+/* --- Quick reply chips --- */
+
+.chips {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.6rem 0.7rem;
+  background: var(--surface);
+  border-block-start: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.chips::-webkit-scrollbar { display: none; }
+
+.chip {
+  font: inherit;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--ground);
+  color: var(--ink);
+  cursor: pointer;
+  flex: none;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.chip:hover { background: var(--accent-soft); border-color: var(--accent); }
+.chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip[disabled] { opacity: 0.5; cursor: default; }
+
+/* --- Composer --- */
+
+.composer {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.7rem 0.8rem;
+  background: var(--surface);
+}
+
+.composer-input {
+  flex: 1;
+  min-inline-size: 0;
+  font: inherit;
+  font-size: 0.88rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--ground);
+  color: var(--ink);
+}
+
+.composer-input:focus { outline: none; border-color: var(--accent); background: var(--surface); }
+
+.composer-send {
+  display: grid;
+  place-items: center;
+  inline-size: 38px;
+  block-size: 38px;
+  flex: none;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.95rem;
+  cursor: pointer;
+  transition: filter 0.15s;
+}
+
+.composer-send:hover { filter: brightness(1.1); }
+.composer-send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Side panel --- */
+
+.side-title { font-size: 1.15rem; font-weight: 700; margin-block-end: 1rem; }
+
+.caps { display: grid; gap: 1rem; }
+
+.caps li { display: flex; gap: 0.8rem; align-items: flex-start; }
+
+.cap-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 38px;
+  block-size: 38px;
+  flex: none;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  font-size: 1.05rem;
+}
+
+.caps h3 { font-size: 0.95rem; font-weight: 700; }
+.caps p { font-size: 0.88rem; color: var(--muted); }
+
+/* --- CTA --- */
+
+.cta {
+  margin-block-start: 2rem;
+  padding: 1.25rem;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+.cta-title { font-weight: 700; font-size: 1.05rem; }
+.cta-body { font-size: 0.88rem; color: var(--muted); margin-block: 0.3rem 0.9rem; }
+
+.cta-btn {
+  display: inline-block;
+  padding: 0.65rem 1.3rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+  font-size: 0.9rem;
+  text-decoration: none;
+  transition: filter 0.15s;
+}
+
+.cta-btn:hover { filter: brightness(1.1); }
+.cta-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- Steps --- */
+
+.steps { margin-block-start: 3.5rem; }
+
+.steps-title { font-size: 1.3rem; font-weight: 700; margin-block-end: 1.25rem; }
+
+.steps-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1.25rem;
+}
+
+.steps-list li {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 1.25rem;
+}
+
+.step-num {
+  display: grid;
+  place-items: center;
+  inline-size: 30px;
+  block-size: 30px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.85rem;
+  font-weight: 700;
+  margin-block-end: 0.7rem;
+}
+
+.steps-list h3 { font-size: 0.98rem; font-weight: 700; margin-block-end: 0.3rem; }
+.steps-list p { font-size: 0.88rem; color: var(--muted); }
+
+/* --- Footer --- */
+
+.footer {
+  border-block-start: 1px solid var(--line);
+  background: var(--surface);
+  padding: 1.5rem 1.25rem 2rem;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.footer a { color: var(--accent); font-weight: 700; text-decoration: none; }
+.footer a:hover { text-decoration: underline; }
+
+.footer-note { margin-block-start: 0.4rem; font-size: 0.78rem; opacity: 0.8; }
+
+/* --- Responsive --- */
+
+@media (max-width: 860px) {
+  .demo-grid { grid-template-columns: minmax(0, 1fr); }
+  .phone-wrap { position: static; }
+  .phone { block-size: 600px; }
+}
+
+@media (max-width: 420px) {
+  .page { padding: 1.5rem 1rem 2.5rem; }
+  .phone { border-radius: 22px; }
+}
+
+/* --- Live vs scripted ---------------------------------------------------
+
+   The widget answers from the real backend. When it cannot, the scripted
+   engine takes over, and both the banner and the per-bubble tag say so. The
+   tag is deliberately not subtle: an unmarked screenshot of canned text is
+   the exact confusion these styles exist to prevent. */
+
+.mode-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.9rem;
+  background: #fff5e0;
+  border-block-end: 1px solid #f0dcae;
+  color: #7a5b12;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
+/* The element carries `hidden` until the fallback engages; without this the
+   display:flex above would win and the banner would always be visible. */
+.mode-banner[hidden] { display: none; }
+
+.mode-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: #d8a22a;
+  flex: none;
+}
+
+.mode-retry {
+  margin-inline-start: auto;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid #d8b45a;
+  border-radius: 999px;
+  background: #fffdf7;
+  color: #7a5b12;
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.mode-retry:hover { background: #fff; }
+
+/* Marks a bubble the scripted engine produced. */
+.msg.scripted .bubble {
+  border: 1px dashed var(--line);
+  background: repeating-linear-gradient(
+    135deg, transparent, transparent 8px, rgb(0 0 0 / 0.02) 8px, rgb(0 0 0 / 0.02) 16px
+  );
+}
+
+.scripted-tag {
+  display: block;
+  margin-block-start: 0.35rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #a3722a;
+  text-transform: uppercase;
+}
+
+/* Which knowledge files the answer came from. */
+.bubble .sources {
+  display: block;
+  margin-block-start: 0.4rem;
+  padding-block-start: 0.35rem;
+  border-block-start: 1px solid var(--line);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+/* --- CTA variants --- */
+
+.cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.cta-btn.ghost {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+
+.cta-admin {
+  display: inline-block;
+  margin-block-start: 0.9rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.cta-admin:hover { color: var(--accent); }

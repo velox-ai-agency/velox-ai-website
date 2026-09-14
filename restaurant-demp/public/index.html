@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>بوت واتساب ذكي للمطاعم · Velox AI</title>
+<meta name="description" content="عرض توضيحي: بوت واتساب ذكي يرد على عملاء مطعمك، يعرض المنيو بالأسعار، ويحجز الطاولات — بالعامية المصرية والخليجية.">
+<link rel="stylesheet" href="/demo.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">V</span>
+    <span class="brand-name">Velox AI</span>
+  </div>
+  <div class="topbar-end">
+    <span class="demo-tag" data-i18n="tag">عرض توضيحي</span>
+    <button class="lang-toggle" id="langToggle" type="button" lang="en">English</button>
+  </div>
+</header>
+
+<main class="page">
+
+  <section class="hero">
+    <p class="eyebrow" data-i18n="hero.eyebrow">بوت واتساب بالذكاء الاصطناعي</p>
+    <h1 data-i18n="hero.title">مطعمك يرد على كل عميل، في ثوانٍ، بدون ما حد يرفع سماعة</h1>
+    <p class="lede" data-i18n="hero.lede">
+      البوت بيفهم العامية المصرية والخليجية، بيعرض المنيو بالأسعار، بيحجز الطاولات،
+      وبيرد على الأسئلة المتكررة 24 ساعة. جرّب المحادثة تحت — اكتب أي حاجة.
+    </p>
+  </section>
+
+  <section class="demo-grid">
+
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="phone-notch" aria-hidden="true"></div>
+
+        <div class="chat-head">
+          <div class="avatar" aria-hidden="true">🌴</div>
+          <div class="chat-head-info">
+            <h2 class="chat-title" data-i18n="chat.title">مطعم النخيل</h2>
+            <p class="chat-status">
+              <span class="dot" aria-hidden="true"></span>
+              <span data-i18n="chat.status">متصل الآن · يرد فوراً</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="mode-banner" id="modeBanner" hidden>
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span id="modeText" data-reason="unreachable">وضع تجريبي بدون اتصال — الردود دي مكتوبة جاهزة، مش من البوت.</span>
+          <button type="button" class="mode-retry" id="modeRetry">جرّب الاتصال تاني</button>
+        </div>
+
+        <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="محادثة تجريبية"></div>
+
+        <div class="chips" id="chips">
+          <button type="button" class="chip" data-say="menu" data-i18n="chip.menu">📋 المنيو</button>
+          <button type="button" class="chip" data-say="book" data-i18n="chip.book">📅 احجز طاولة</button>
+          <button type="button" class="chip" data-say="hours" data-i18n="chip.hours">🕐 المواعيد</button>
+          <button type="button" class="chip" data-say="location" data-i18n="chip.location">📍 الفروع</button>
+          <button type="button" class="chip" data-say="delivery" data-i18n="chip.delivery">🛵 الدليفري</button>
+          <button type="button" class="chip" data-say="voice" data-i18n="chip.voice">🎙️ رسالة صوتية</button>
+        </div>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <input
+            type="text"
+            id="userInput"
+            class="composer-input"
+            data-i18n-placeholder="composer.placeholder"
+            placeholder="اكتب رسالتك…"
+            aria-label="رسالتك">
+          <button type="submit" class="composer-send" aria-label="إرسال">
+            <span aria-hidden="true">➤</span>
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <aside class="side">
+      <h2 class="side-title" data-i18n="side.title">اللي البوت بيعمله فعلاً</h2>
+      <ul class="caps">
+        <li>
+          <span class="cap-icon" aria-hidden="true">🗣️</span>
+          <div>
+            <h3 data-i18n="cap.dialect.title">يفهم العامية</h3>
+            <p data-i18n="cap.dialect.body">مصري وخليجي، مش فصحى جوجل. بيفهم «عايز احجز» و«ابغى طاولة».</p>
+          </div>
+        </li>
+        <li>
+          <span class="cap-icon" aria-hidden="true">📋</span>
+          <div>
+            <h3 data-i18n="cap.menu.title">منيو بالأسعار</h3>
+            <p data-i18n="cap.menu.body">بيعرض الأصناف والأسعار من الملف اللي بترفعه، وبيتحدّث فوراً لما تغيّره.</p>
+          </div>
+        </li>
+        <li>
+          <span class="cap-icon" aria-hidden="true">📅</span>
+          <div>
+            <h3 data-i18n="cap.booking.title">حجز طاولات</h3>
+            <p data-i18n="cap.booking.body">بيجمع التاريخ والوقت وعدد الأفراد بنفسه، ويأكّد الحجز في محادثة واحدة.</p>
+          </div>
+        </li>
+        <li>
+          <span class="cap-icon" aria-hidden="true">🎙️</span>
+          <div>
+            <h3 data-i18n="cap.voice.title">رسائل صوتية</h3>
+            <p data-i18n="cap.voice.body">العميل يبعت فويس نوت بالعربي، البوت يفهمه ويرد عليه عادي.</p>
+          </div>
+        </li>
+        <li>
+          <span class="cap-icon" aria-hidden="true">🌐</span>
+          <div>
+            <h3 data-i18n="cap.lang.title">عربي وإنجليزي</h3>
+            <p data-i18n="cap.lang.body">بيرد بنفس لغة العميل، وبيحوّل لموظف بشري لو السؤال خارج نطاقه.</p>
+          </div>
+        </li>
+      </ul>
+
+      <div class="cta">
+        <p class="cta-title" data-i18n="cta.title">عايز البوت ده لمطعمك؟</p>
+        <p class="cta-body" data-i18n="cta.body">بيتظبط على منيو مطعمك ومواعيده وفروعه في يوم واحد.</p>
+        <div class="cta-actions">
+          <a class="cta-btn" href="https://wa.me/201001557788" data-i18n="cta.btn">كلّمنا على واتساب</a>
+          <a class="cta-btn ghost" href="https://t.me/velox_ai_bot0_bot" data-i18n="cta.telegram">جرّبه على تليجرام</a>
+        </div>
+        <a class="cta-admin" href="https://velox.veloxai.work/admin?token=ZmEwNmRlNDAtMDQ1OC00OGVhLTgyM2UtOWI0NjMzMTZiZTViLjVhNzUyNjNhNDg3MzNmYTFkNTA0MDNmOGIyODZiNDZiLg.d7fa0c934df17981c6c7c6666802ac068641e3e77c1ab0e3f404df09f98c2ff1"
+           data-i18n="cta.admin">لوحة تحكم العميل</a>
+      </div>
+    </aside>
+
+  </section>
+
+  <section class="steps">
+    <h2 class="steps-title" data-i18n="steps.title">بيشتغل إزاي</h2>
+    <ol class="steps-list">
+      <li>
+        <span class="step-num" aria-hidden="true">1</span>
+        <h3 data-i18n="step1.title">ابعت ملف مطعمك</h3>
+        <p data-i18n="step1.body">المنيو، المواعيد، الفروع، أي أسئلة متكررة — ملف واحد.</p>
+      </li>
+      <li>
+        <span class="step-num" aria-hidden="true">2</span>
+        <h3 data-i18n="step2.title">اربط رقم الواتساب</h3>
+        <p data-i18n="step2.body">رقمك الحالي، أو رقم جديد مخصص للطلبات. من غير ما تغيّر حاجة.</p>
+      </li>
+      <li>
+        <span class="step-num" aria-hidden="true">3</span>
+        <h3 data-i18n="step3.title">البوت يشتغل</h3>
+        <p data-i18n="step3.body">بيرد على العملاء على طول، وبيوريك كل محادثة في لوحة التحكم.</p>
+      </li>
+    </ol>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <p>
+    <span data-i18n="footer.powered">مدعوم بـ</span>
+    <a href="https://veloxai.work">Velox AI</a>
+    <span data-i18n="footer.tail">— أتمتة بالذكاء الاصطناعي للمطاعم في مصر والخليج</span>
+  </p>
+  <p class="footer-note" data-i18n="footer.note">
+    هذه محادثة تجريبية بغرض العرض. الأسماء والأسعار أمثلة فقط.
+  </p>
+</footer>
+
+<script src="/demo.js"></script>
+</body>
+</html>

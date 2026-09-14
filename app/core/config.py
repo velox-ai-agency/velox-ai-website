@@ -221,6 +221,71 @@ class Settings(BaseSettings):
         description="Tenant used when an inbound message has no channel binding yet",
     )
 
+    # Customer portal. The owner reaches it through a signed link we issue — no
+    # passwords, no signup, no sessions — and it exposes their knowledge base
+    # and their customers' conversations, so its settings live together here
+    # rather than scattered through the sections above.
+    portal_enabled: bool = Field(
+        default=True, description="Serve the customer portal routes"
+    )
+    portal_link_ttl_days: int = Field(
+        default=0,
+        description="Days a portal link stays valid. 0 means no expiry: the "
+        "owner will bookmark the link, and a bookmark that dies is a support "
+        "ticket. Revocation is per-tenant instead — rotating the tenant's "
+        "portal_salt kills every link ever issued for it.",
+    )
+    portal_max_upload_bytes: int = Field(
+        default=5_000_000,
+        description="Largest uploaded price-list file to accept. Refused with a "
+        "named error rather than read into memory first.",
+    )
+    portal_test_rate_limit_per_hour: int = Field(
+        default=60,
+        description="Test-your-bot calls allowed per tenant per hour. Each one "
+        "costs a real model call, so an owner who leaves the page open with a "
+        "stuck retry loop must not be able to burn the provider budget.",
+    )
+    portal_default_language: str = Field(
+        default="ar",
+        description="Portal language before the owner picks one: ar or en",
+    )
+
+    # Public demo chat. The showcase sites address a tenant by slug and call
+    # this from the browser, making it the one route that is both
+    # unauthenticated and expensive: every call is a model invocation plus an
+    # embedding call for retrieval. The rate limit is the control.
+    chat_rate_limit_per_hour: int = Field(
+        default=40,
+        description="Chat messages allowed per client IP per tenant per hour. "
+        "Keeps one visitor, or one stuck retry loop, from consuming the whole "
+        "demo. Not the control on spend — see chat_tenant_rate_limit_per_hour.",
+    )
+    chat_tenant_rate_limit_per_hour: int = Field(
+        default=300,
+        description="Chat messages allowed per tenant per hour across all "
+        "callers. This is the one that bounds the bill: a demo link is "
+        "shareable and its traffic arrives from many addresses, so a per-IP "
+        "limit alone would not cap total spend. Deliberately far above what a "
+        "meeting generates, so that tripping it means abuse rather than a "
+        "busy afternoon.",
+    )
+    chat_max_message_chars: int = Field(
+        default=1000,
+        description="Longest accepted customer message. Bounded so a public "
+        "endpoint cannot be used to push arbitrary volume into the prompt.",
+    )
+    cors_origins: str = Field(
+        default="",
+        description="Comma-separated origins allowed to call the API from a "
+        "browser — the demo sites, e.g. "
+        "'https://restaurant-demo.pages.dev,https://velox-re-template.pages.dev'. "
+        "Empty means no cross-origin access at all, which is the safe default: "
+        "the API was server-to-server before the demos existed. Held as a "
+        "string rather than a list because pydantic-settings JSON-decodes list "
+        "fields out of the environment, so a comma-separated value would be a "
+        "startup error; parse it with cors_origin_list.",
+    )
 
     # Embeddings / RAG
     # Both working embedding models on NVIDIA are 2048-dimensional. The column
@@ -346,6 +411,11 @@ class Settings(BaseSettings):
     def sync_database_url(self) -> str:
         """Synchronous database URL for Alembic."""
         return self.database_url.replace("postgresql+asyncpg://", "postgresql://")
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Configured CORS origins, split on commas with blanks dropped."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
 
 settings = Settings()

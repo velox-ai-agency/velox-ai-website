@@ -84,6 +84,30 @@ async def get_default_tenant_id(session: AsyncSession) -> UUID | None:
     return result.scalar_one_or_none()
 
 
+async def get_active_tenant_by_slug(
+    session: AsyncSession, slug: str
+) -> Tenant | None:
+    """Fetch a tenant by its public slug, if it is active.
+
+    The demo sites name their tenant in the URL, so this is the one lookup
+    where the caller picks the tenant rather than presenting a signed token.
+    ``is_active`` sits in the WHERE clause instead of being checked afterwards,
+    so a deactivated tenant is indistinguishable from one that never existed —
+    the public chat endpoint answers 404 for both.
+
+    Args:
+        session: Open database session.
+        slug: The tenant's public slug.
+
+    Returns:
+        The tenant, or None when no active tenant holds that slug.
+    """
+    result = await session.execute(
+        select(Tenant).where(Tenant.slug == slug, Tenant.is_active.is_(True))
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_or_create_tenant(
     session: AsyncSession,
     slug: str,

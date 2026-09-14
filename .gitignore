@@ -30,6 +30,11 @@ knowledge/*
 !knowledge/demo-coffee/
 !knowledge/demo-oud/
 !knowledge/demo-clinic/
+# demo-restaurant backs the public showcase site, so its content has to be
+# reproducible from the repo: the page quotes the same prices these files give
+# the bot, and a demo whose knowledge lives on one machine cannot be rebuilt.
+# Same rule as above — synthetic only, and this is the last exception.
+!knowledge/demo-restaurant/
 *.log
 
 # Editors / OS
