@@ -20,8 +20,108 @@
     <option value="gulf"{{ ' selected' if current_dialect == 'gulf' }}>{{ t('settings.dialect.gulf') }}</option>
   </select>
 
+  {# The bot's presentation. Kept in this form rather than behind its own
+     screen: it is the same kind of thing as the name and the dialect — what
+     the shop has decided about how its bot behaves — and an owner who came
+     here to change the name should not have to find a second page to change
+     what the bot says first. #}
+  <section class="admin-panel"
+           id="bot-panel"
+           data-msg-label="{{ t('settings.menu_item_label') }}"
+           data-msg-question="{{ t('settings.menu_item_question') }}"
+           data-msg-remove="{{ t('settings.menu_remove') }}">
+    <h2>{{ t('settings.bot_heading') }}</h2>
+    <p class="hint">{{ t('settings.bot_hint') }}</p>
+
+    <label class="field-label" for="welcome">{{ t('settings.welcome_label') }}</label>
+    <textarea id="welcome" name="welcome" rows="4">{{ current_welcome }}</textarea>
+    <p class="hint">{{ t('settings.welcome_hint') }}</p>
+
+    <label class="field-label" for="description">{{ t('settings.description_label') }}</label>
+    <input type="text" id="description" name="description" maxlength="512"
+           value="{{ current_description }}">
+    <p class="hint">{{ t('settings.description_hint') }}</p>
+    <p class="hint">{{ t('settings.profile_note') }}</p>
+
+    <label class="field-label">{{ t('settings.menu_label') }}</label>
+    <p class="hint">{{ t('settings.menu_hint') }}</p>
+
+    {# Existing rows are rendered server-side so the page works without the
+       script; the button below only ever adds another one. #}
+    <div id="menu-rows">
+      {% for item in current_menu %}
+      <div class="menu-row">
+        <input type="text" name="menu_label" value="{{ item.label }}"
+               placeholder="{{ t('settings.menu_item_label') }}"
+               aria-label="{{ t('settings.menu_item_label') }}">
+        <input type="text" name="menu_question" value="{{ item.question }}"
+               placeholder="{{ t('settings.menu_item_question') }}"
+               aria-label="{{ t('settings.menu_item_question') }}">
+        <button type="button" class="button small danger menu-remove">{{ t('settings.menu_remove') }}</button>
+      </div>
+      {% endfor %}
+    </div>
+
+    <div class="form-actions">
+      <button type="button" class="button small" id="menu-add">{{ t('settings.menu_add') }}</button>
+      <span class="form-status">{{ t('settings.menu_limit', limit=menu_limit) }}</span>
+    </div>
+  </section>
+
   <div class="form-actions">
     <button type="submit" class="button primary">{{ t('common.save') }}</button>
   </div>
 </form>
+
+{# Cloned for each added row. A <template> rather than a string of HTML in the
+   script, so every value still goes in through createElement/textContent. #}
+<template id="menu-row-template">
+  <div class="menu-row">
+    <input type="text" name="menu_label" placeholder="" aria-label="">
+    <input type="text" name="menu_question" placeholder="" aria-label="">
+    <button type="button" class="button small danger menu-remove"></button>
+  </div>
+</template>
+
+<script>
+(function () {
+  "use strict";
+
+  var panel = document.getElementById("bot-panel");
+  var rows = document.getElementById("menu-rows");
+  var template = document.getElementById("menu-row-template");
+
+  if (!panel || !rows || !template) { return; }
+
+  function fill(input, placeholder, label) {
+    input.placeholder = placeholder;
+    input.setAttribute("aria-label", label);
+  }
+
+  function bindRemove(row) {
+    var button = row.querySelector(".menu-remove");
+    button.addEventListener("click", function () {
+      row.remove();
+    });
+  }
+
+  // The server-rendered rows need the same handler as any row added later.
+  Array.prototype.forEach.call(rows.querySelectorAll(".menu-row"), bindRemove);
+
+  document.getElementById("menu-add").addEventListener("click", function () {
+    var clone = template.content.cloneNode(true);
+    var row = clone.querySelector(".menu-row");
+    var label = panel.dataset.msgLabel;
+    var question = panel.dataset.msgQuestion;
+    fill(row.querySelector("input[name=menu_label]"), label, label);
+    fill(row.querySelector("input[name=menu_question]"), question, question);
+    row.querySelector(".menu-remove").textContent = panel.dataset.msgRemove;
+    bindRemove(row);
+    rows.appendChild(clone);
+    // Focus the new button so the owner can type straight into it rather than
+    // hunting for the row they just asked for.
+    rows.lastElementChild.querySelector("input").focus();
+  });
+})();
+</script>
 {% endblock %}

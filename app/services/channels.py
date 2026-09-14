@@ -7,6 +7,7 @@ already drained, a retry could not reproduce the reply anyway.
 """
 
 import logging
+from typing import Any
 
 import httpx
 
@@ -61,6 +62,7 @@ async def send_reply(
     peer: str,
     text: str,
     *,
+    reply_markup: dict | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
     """Deliver a reply over the given channel.
@@ -69,6 +71,9 @@ async def send_reply(
         channel: ``telegram`` or ``evolution``.
         peer: Stored peer identifier from the conversation.
         text: Reply body.
+        reply_markup: Channel-native keyboard to attach, if the channel has
+            one. Ignored by channels that do not — Evolution renders the menu
+            as text instead (see ``app.services.bot_menu``).
         client: Injected HTTP client (used by tests); one is created if omitted.
 
     Returns:
@@ -78,12 +83,55 @@ async def send_reply(
         return False
 
     if channel == "telegram":
-        return await _send_telegram(peer, text, client=client)
+        return await _send_telegram(
+            peer, text, reply_markup=reply_markup, client=client
+        )
     if channel in ("evolution", "whatsapp"):
         return await _send_evolution(peer, text, client=client)
 
     logger.warning("channel.unsupported channel=%s peer=%s", channel, peer)
     return False
+
+
+async def answer_callback_query(
+    callback_id: str,
+    *,
+    text: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """Acknowledge a Telegram button tap, clearing the client's spinner.
+
+    Telegram shows a loading indicator on the button until this is called, so
+    skipping it makes every tap look like it did nothing for the seconds before
+    the answer arrives. Best-effort like the rest of this module.
+
+    Note:
+        This is Telegram-only. Evolution has no callback concept, so a tap
+        there cannot exist to acknowledge.
+
+    Args:
+        callback_id: The callback query's id.
+        text: Optional notice shown briefly to the user. Kept unused by default
+            because the answer itself is what the customer is waiting for.
+        client: Injected HTTP client (used by tests); one is created if omitted.
+
+    Returns:
+        True if Telegram accepted the acknowledgement.
+    """
+    if not settings.telegram_bot_token:
+        return False
+
+    payload: dict[str, Any] = {"callback_query_id": callback_id}
+    if text:
+        payload["text"] = text
+    return await _post_best_effort(
+        f"https://api.telegram.org/bot{settings.telegram_bot_token}"
+        "/answerCallbackQuery",
+        payload,
+        callback_id,
+        label="telegram_callback",
+        client=client,
+    )
 
 
 async def send_presence(
@@ -114,7 +162,7 @@ async def send_presence(
     return False
 
 
-async def _post_presence(
+async def _post_best_effort(
     url: str,
     payload: dict,
     peer: str,
@@ -123,11 +171,12 @@ async def _post_presence(
     headers: dict[str, str] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> bool:
-    """POST a presence signal, swallowing every failure.
+    """POST a side-channel signal, swallowing every failure.
 
-    A typing indicator is a nicety; a channel outage must never affect the reply
-    that follows it. Failures are logged at debug because they are expected
-    whenever the channel is not configured for the peer.
+    A typing indicator and a callback acknowledgement are both courtesies: the
+    reply that follows is the product, and a channel outage while sending one
+    must never affect it. Failures are logged at debug because they are
+    expected whenever the channel is not configured for the peer.
     """
     owns_client = client is None
     http_client = client or httpx.AsyncClient(timeout=settings.llm_timeout_seconds)
@@ -157,7 +206,7 @@ async def _presence_telegram(
         chat_id: int | str = int(peer)
     except ValueError:
         chat_id = peer
-    return await _post_presence(
+    return await _post_best_effort(
         f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendChatAction",
         {"chat_id": chat_id, "action": "typing"},
         peer,
@@ -176,7 +225,7 @@ async def _presence_evolution(
     """
     if not settings.evolution_api_key:
         return False
-    return await _post_presence(
+    return await _post_best_effort(
         f"{settings.evolution_api_url.rstrip('/')}"
         f"/chat/sendPresence/{settings.evolution_instance_name}",
         {
@@ -192,9 +241,19 @@ async def _presence_evolution(
 
 
 async def _send_telegram(
-    peer: str, text: str, *, client: httpx.AsyncClient | None = None
+    peer: str,
+    text: str,
+    *,
+    reply_markup: dict | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> bool:
-    """Send one or more messages via the Telegram Bot API."""
+    """Send one or more messages via the Telegram Bot API.
+
+    A ``reply_markup`` is attached to the **last** chunk only. Telegram renders
+    a keyboard beneath whichever message carries it, so attaching it to every
+    chunk of a long reply would stack an identical set of buttons under each
+    one and leave the customer scrolling past three copies of the menu.
+    """
     if not settings.telegram_bot_token:
         logger.warning("channel.telegram_no_token peer=%s", peer)
         return False
@@ -209,12 +268,14 @@ async def _send_telegram(
     http_client = client or httpx.AsyncClient(timeout=settings.llm_timeout_seconds)
     delivered = True
 
+    chunks = _chunk(text, TELEGRAM_MAX_CHARS)
     try:
-        for chunk in _chunk(text, TELEGRAM_MAX_CHARS):
+        for index, chunk in enumerate(chunks):
+            payload: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+            if reply_markup is not None and index == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
             try:
-                response = await http_client.post(
-                    url, json={"chat_id": chat_id, "text": chunk}
-                )
+                response = await http_client.post(url, json=payload)
             except httpx.HTTPError as exc:
                 logger.error("channel.telegram_transport_error peer=%s error=%s", peer, exc)
                 return False

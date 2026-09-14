@@ -427,3 +427,31 @@ button:focus-visible, a:focus-visible {
   font-size: 0.9rem;
   align-self: center;
 }
+
+/* --- Bot presentation rows (settings screen) --- */
+
+/* A button label and the question behind it, edited side by side. The
+   question column is the wider one because it holds a sentence while the
+   label holds a noun phrase. */
+.menu-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.5rem;
+}
+
+.menu-row input[name="menu_label"] { flex: 1 1 35%; }
+.menu-row input[name="menu_question"] { flex: 1 1 65%; }
+.menu-row .button { flex: none; }
+
+/* Below this the two fields would each be too narrow to read what was typed,
+   so they stack instead. */
+@media (max-width: 34rem) {
+  .menu-row {
+    flex-wrap: wrap;
+  }
+  .menu-row input,
+  .menu-row .button {
+    flex: 1 1 100%;
+  }
+}

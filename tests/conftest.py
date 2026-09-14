@@ -213,12 +213,18 @@ async def clean_state(tenant_id: UUID) -> AsyncIterator[None]:
             # and those commits outlive the test. Without this reset every
             # later test inherits a rotated salt or a deactivated tenant and
             # fails with an order-dependent 403 that points nowhere.
+            #
+            # settings is reset for the same reason and one more: it carries
+            # the bot's welcome text and services menu, so a leftover menu
+            # would hand the next test a keyboard it never configured and a
+            # green result that means nothing.
             tenant = await session.get(Tenant, tenant_id)
             if tenant is not None:
                 tenant.name = "Default Workspace"
                 tenant.dialect = "egyptian"
                 tenant.portal_salt = ""
                 tenant.is_active = True
+                tenant.settings = None
             await session.execute(delete(Message).where(Message.tenant_id == tenant_id))
             await session.execute(
                 delete(Conversation).where(Conversation.tenant_id == tenant_id)
@@ -307,9 +313,29 @@ def presence_calls() -> list[tuple[str, str]]:
     return []
 
 
+@pytest.fixture
+def sent_markup() -> list[dict[str, Any]]:
+    """The full delivery calls recorded by ``stub_llm``, keyboards included.
+
+    ``stub_llm`` itself stays a list of ``(channel, peer, text)`` triples
+    because a dozen tests assert on exactly that. This is the same stream with
+    the ``reply_markup`` kept, for the tests that care whether a keyboard was
+    attached — which the triple throws away.
+    """
+    return []
+
+
+@pytest.fixture
+def callback_queries() -> list[str]:
+    """Callback ids acknowledged by the worker, recorded by ``stub_worker_network``."""
+    return []
+
+
 @pytest.fixture(autouse=True)
 def stub_llm(
-    monkeypatch: pytest.MonkeyPatch, presence_calls: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch,
+    presence_calls: list[tuple[str, str]],
+    sent_markup: list[dict[str, Any]],
 ) -> list[tuple[str, str, str]]:
     """Keep the suite off the network and record what would have been sent.
 
@@ -327,6 +353,14 @@ def stub_llm(
 
     async def _fake_send(channel: str, peer: str, text: str, **kwargs: Any) -> bool:
         sent.append((channel, peer, text))
+        sent_markup.append(
+            {
+                "channel": channel,
+                "peer": peer,
+                "text": text,
+                "reply_markup": kwargs.get("reply_markup"),
+            }
+        )
         return True
 
     async def _fake_presence(channel: str, peer: str, **kwargs: Any) -> bool:
@@ -338,6 +372,25 @@ def stub_llm(
     monkeypatch.setattr("app.workers.tasks.send_reply", _fake_send)
     monkeypatch.setattr("app.workers.tasks.send_presence", _fake_presence)
     return sent
+
+
+@pytest.fixture(autouse=True)
+def stub_worker_network(
+    monkeypatch: pytest.MonkeyPatch, callback_queries: list[str]
+) -> None:
+    """Keep the worker's non-reply Telegram calls off the network.
+
+    Acknowledging a button tap is a real ``answerCallbackQuery`` to
+    api.telegram.org. Without this, any test that runs a worker over a tapped
+    menu would post to the live bot with the token from ``.env`` — the same
+    reason ``stub_llm`` exists, for the one call it does not cover.
+    """
+
+    async def _fake_answer(callback_id: str, **kwargs: Any) -> bool:
+        callback_queries.append(callback_id)
+        return True
+
+    monkeypatch.setattr("app.workers.tasks.answer_callback_query", _fake_answer)
 
 
 def fake_vector(*, axis: int = 0) -> list[float]:
@@ -484,6 +537,74 @@ def telegram_update(text: str, update_id: int, peer: str = TEST_PEER) -> dict[st
             "text": text,
         },
     }
+
+
+def telegram_callback_update(
+    data: str,
+    update_id: int = 90,
+    peer: str = TEST_PEER,
+    callback_id: str = "CALLBACK-1",
+) -> dict[str, Any]:
+    """Build a Telegram update payload for a menu button tap.
+
+    Shaped like the real thing: a ``callback_query`` with its own ``id``, the
+    message the keyboard is attached to, and the ``data`` the button carried.
+    """
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": callback_id,
+            "from": {"id": int(peer), "first_name": "Tester"},
+            "message": {
+                "message_id": update_id,
+                "chat": {"id": int(peer), "type": "private"},
+                "text": "أهلاً",
+            },
+            "data": data,
+        },
+    }
+
+
+async def queued_jobs() -> list[dict[str, Any]]:
+    """The jobs waiting in the ARQ queue, in due order.
+
+    Reads the queue directly rather than running a worker, so a test can assert
+    on what the webhook decided to schedule without also doing the work.
+
+    Two pieces of ARQ's storage are needed, which is why this does not simply
+    read the sorted set: the queue holds job *ids* scored by when each becomes
+    due (in milliseconds), and each payload lives under its own key, pickled.
+    ``arq.jobs.Job`` is asked to deserialize rather than unpickling by hand —
+    the payload format is ARQ's, not ours.
+
+    Returns:
+        One dict per pending job, with ``function``, ``args`` and ``due_ms``.
+        Entries that cannot be read are skipped rather than failing the
+        assertion that asked for them.
+    """
+    from arq.jobs import Job
+
+    from app.core.arq import get_arq_pool
+
+    pool = await get_arq_pool()
+    redis = await get_redis()
+    jobs: list[dict[str, Any]] = []
+
+    pending = await redis.zrange(settings.arq_queue_name, 0, -1, withscores=True)
+    for job_id, due_ms in pending:
+        info = await Job(
+            job_id, redis=pool, _queue_name=settings.arq_queue_name
+        ).info()
+        if info is None:
+            continue
+        jobs.append(
+            {
+                "function": info.function,
+                "args": list(info.args),
+                "due_ms": due_ms,
+            }
+        )
+    return jobs
 
 
 def evolution_message(text: str, from_me: bool = False, peer: str = TEST_PEER) -> dict[str, Any]:

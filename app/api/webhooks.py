@@ -18,7 +18,15 @@ from app.core.config import settings
 from app.schemas.webhook import (
     EvolutionWebhook,
     InboundMessage,
+    TelegramCallbackQuery,
+    TelegramMessage,
     TelegramUpdate,
+)
+from app.services.commands import (
+    enqueue_command,
+    enqueue_menu_tap,
+    is_known_command,
+    parse_command,
 )
 from app.services.debounce import buffer_message
 from app.services.tenants import resolve_tenant_id
@@ -48,6 +56,46 @@ def _secret_ok(provided: str | None, expected: str) -> bool:
     )
 
 
+# Telegram nests each attachment under its own key. Only voice and audio have a
+# transcription path, but every kind here is still an attachment, and saying so
+# is what keeps a photo captioned "/start" out of the command fast-path.
+_ATTACHMENT_KEYS = ("photo", "document", "video", "video_note", "sticker", "animation")
+
+# The same two the worker transcribes (``_TRANSCRIBABLE`` in
+# app/workers/tasks.py). They are the only media that may be buffered with no
+# text at all, because the text arrives later from the transcriber. Kept here
+# rather than imported so the webhook does not depend on a worker module.
+_TRANSCRIBABLE = frozenset({"voice", "audio"})
+
+
+def _telegram_media_kind(message: TelegramMessage) -> str | None:
+    """Classify a Telegram message's attachment, if it has one.
+
+    The schema models the two kinds the bot transcribes; every other kind is
+    read off the tolerated extras, so a new attachment type upstream is
+    recognised without a schema change.
+
+    Args:
+        message: The Telegram message object.
+
+    Returns:
+        ``"voice"`` or ``"audio"``, ``"image"`` for a photo, ``"document"`` for
+        any other attachment, or None when the message carries no attachment.
+    """
+    if message.voice is not None:
+        return "voice"
+    if message.audio is not None:
+        return "audio"
+
+    extras = message.model_extra or {}
+    for key in _ATTACHMENT_KEYS:
+        if extras.get(key):
+            # "image" rather than "photo" to match how the Evolution path
+            # reports a WhatsApp image; the two channels mean the same thing.
+            return "image" if key == "photo" else "document"
+    return None
+
+
 def _extract_telegram_text(update: TelegramUpdate) -> InboundMessage | None:
     """Normalize a Telegram update into an InboundMessage.
 
@@ -61,16 +109,14 @@ def _extract_telegram_text(update: TelegramUpdate) -> InboundMessage | None:
     if message is None:
         return None
 
-    media_type = None
+    media_type = _telegram_media_kind(message)
     text = message.text or message.caption or ""
-    if message.voice is not None:
-        media_type = "voice"
-    elif message.audio is not None:
-        media_type = "audio"
 
     # Voice notes carry no text until Phase 4 transcribes them; buffering them
-    # now means transcription can be added without changing this path.
-    if not text and media_type is None:
+    # now means transcription can be added without changing this path. An
+    # attachment with no caption carries nothing to act on at all, and
+    # buffering it would put an empty turn in front of the model.
+    if not text and media_type not in _TRANSCRIBABLE:
         return None
 
     sender = message.from_
@@ -130,30 +176,78 @@ def _extract_evolution_text(payload: EvolutionWebhook) -> InboundMessage | None:
     )
 
 
+async def _resolve(channel: str, peer: str, identifier: str | None) -> str | None:
+    """Resolve the tenant an inbound event belongs to.
+
+    Args:
+        channel: Messaging channel.
+        peer: Channel-side user identifier, for logging only.
+        identifier: Channel-side identity used to resolve the tenant.
+
+    Returns:
+        The tenant's id as a string, or None when nothing could be resolved —
+        which means the database was never seeded.
+    """
+    async with async_session_factory() as session:
+        tenant_id = await resolve_tenant_id(session, channel, identifier)
+
+    if tenant_id is None:
+        logger.warning(
+            "webhook.no_tenant channel=%s peer=%s — is the database seeded?",
+            channel,
+            peer,
+        )
+        return None
+    return str(tenant_id)
+
+
 async def _ingest(message: InboundMessage, identifier: str | None) -> None:
-    """Resolve the tenant and buffer the message for debounced processing.
+    """Attribute a message to a tenant, then queue or buffer it.
+
+    A bot command is queued immediately; everything else is buffered for the
+    debounce window. The branch sits here, after tenant resolution and before
+    buffering, so both paths are attributed identically.
 
     Args:
         message: Normalized inbound message.
         identifier: Channel-side identity used to resolve the tenant.
     """
-    async with async_session_factory() as session:
-        tenant_id = await resolve_tenant_id(session, message.channel, identifier)
-
+    tenant_id = await _resolve(message.channel, message.peer, identifier)
     if tenant_id is None:
-        logger.warning(
-            "webhook.no_tenant channel=%s peer=%s — is the database seeded?",
-            message.channel,
-            message.peer,
-        )
+        return
+
+    # Media is excluded deliberately: a photo captioned "/start" is a photo,
+    # and treating it as a command would discard the image the customer sent.
+    command = parse_command(message.text) if message.media_type is None else None
+    if command is not None and is_known_command(command):
+        await enqueue_command(tenant_id, message.channel, message.peer, command)
         return
 
     await buffer_message(
-        str(tenant_id),
+        tenant_id,
         message.channel,
         message.peer,
         message.model_dump(exclude_none=True),
     )
+
+
+async def _ingest_callback(callback: TelegramCallbackQuery) -> None:
+    """Attribute a button tap to a tenant and queue it.
+
+    Args:
+        callback: The parsed callback query.
+    """
+    if not callback.data:
+        # A callback without data is not one of our keyboards — a game or a
+        # payment button, if this bot ever grows one.
+        return
+
+    peer = str(callback.message.chat.id)
+    tenant_id = await _resolve("telegram", peer, identifier=None)
+    if tenant_id is None:
+        return
+
+    await enqueue_menu_tap(tenant_id, "telegram", peer, callback.id, callback.data)
 
 
 @router.post("/telegram")
@@ -173,6 +267,13 @@ async def telegram_webhook(request: Request) -> Response:
 
         raw: dict[str, Any] = await request.json()
         update = TelegramUpdate.model_validate(raw)
+
+        # A tap arrives as its own update type, carrying no message. Handled
+        # first so it cannot be mistaken for an update with nothing in it.
+        if update.callback_query is not None:
+            await _ingest_callback(update.callback_query)
+            return Response(status_code=200)
+
         message = _extract_telegram_text(update)
         if message is not None:
             await _ingest(message, identifier=None)

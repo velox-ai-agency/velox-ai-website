@@ -74,6 +74,27 @@ class TelegramMessage(BaseModel):
     caption: str | None = None
 
 
+class TelegramCallbackQuery(BaseModel):
+    """A Telegram button tap.
+
+    Arrives as its own update type rather than as a message, which is why the
+    bot's menu buttons need a branch of their own: nothing about a tap looks
+    like a customer typing.
+
+    ``message`` is required in practice — it is the message the keyboard is
+    attached to, and its ``chat.id`` is where the answer has to go. A tap whose
+    message Telegram declines to include cannot be answered at all, so it is
+    left to fail validation and be logged rather than half-handled here.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    from_: TelegramUser | None = Field(default=None, alias="from")
+    message: TelegramMessage
+    data: str | None = None
+
+
 class TelegramUpdate(BaseModel):
     """A Telegram webhook update (subset)."""
 
@@ -82,6 +103,7 @@ class TelegramUpdate(BaseModel):
     update_id: int
     message: TelegramMessage | None = None
     edited_message: TelegramMessage | None = None
+    callback_query: TelegramCallbackQuery | None = None
 
 
 class EvolutionKey(BaseModel):

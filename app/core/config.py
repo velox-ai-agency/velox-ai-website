@@ -223,6 +223,16 @@ class Settings(BaseSettings):
             "which is worse than never having been told anything."
         ),
     )
+    menu_expired_text: str = Field(
+        default="القايمة اتغيرت من شوية. اكتب /start تاني وأنا أوريك الاختيارات.",
+        description=(
+            "Sent when a tapped menu button no longer matches the tenant's "
+            "menu — the owner edited it between the keyboard being sent and "
+            "the button being tapped. Naming the reason matters: silently "
+            "asking a different question would look like the bot answering "
+            "something nobody chose. States no business fact."
+        ),
+    )
 
     # Tenancy
     default_tenant_slug: str = Field(

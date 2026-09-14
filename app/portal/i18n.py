@@ -98,6 +98,34 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings.dialect.egyptian": "مصري",
         "settings.dialect.gulf": "خليجي",
         "settings.saved": "اتحفظ. الردود الجديدة هتستخدم الإعدادات دي.",
+        # Bot presentation
+        "settings.bot_heading": "شكل البوت للعملاء",
+        "settings.bot_hint": (
+            "دي الحاجة اللي العميل بيشوفها قبل ما يسأل أي سؤال. من غيرها "
+            "المحادثة بتبدأ فاضية والعميل مش عارف يسأل عن ايه."
+        ),
+        "settings.welcome_label": "رسالة الترحيب",
+        "settings.welcome_hint": (
+            "بتتبعت لما العميل يبدأ المحادثة. لو سيبتها فاضية، البوت هيستخدم "
+            "رسالة جاهزة فيها اسم المحل."
+        ),
+        "settings.description_label": "وصف البوت",
+        "settings.description_hint": (
+            "بيظهر للعميل في تيليجرام قبل ما يكتب أي حاجة."
+        ),
+        "settings.menu_label": "الخدمات اللي البوت بيعرضها",
+        "settings.menu_hint": (
+            "الزرار هو اللي العميل بيقراه، والسؤال هو اللي البوت بيجاوب عليه. "
+            "اكتب السؤال بالطريقة اللي العميل بيسأل بيها."
+        ),
+        "settings.menu_item_label": "الزرار",
+        "settings.menu_item_question": "السؤال",
+        "settings.menu_add": "أضف خدمة",
+        "settings.menu_remove": "امسح",
+        "settings.menu_limit": "أقصى عدد للخدمات {limit}.",
+        "settings.profile_note": (
+            "وصف البوت في تيليجرام بيتحدّث بأمر منفصل، مش مع كل حفظ."
+        ),
         # Conversations screen
         "conversations.title": "المحادثات",
         "conversations.intro": (
@@ -239,6 +267,35 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings.dialect.egyptian": "Egyptian",
         "settings.dialect.gulf": "Gulf",
         "settings.saved": "Saved. New replies will use these settings.",
+        # Bot presentation
+        "settings.bot_heading": "How the bot presents itself",
+        "settings.bot_hint": (
+            "What a customer sees before they ask anything. Without it the "
+            "chat opens empty and they have no idea what to ask."
+        ),
+        "settings.welcome_label": "Welcome message",
+        "settings.welcome_hint": (
+            "Sent when a customer starts the chat. Leave it blank and the bot "
+            "uses a ready-made greeting naming the shop."
+        ),
+        "settings.description_label": "Bot description",
+        "settings.description_hint": (
+            "What a customer reads in Telegram before they type anything."
+        ),
+        "settings.menu_label": "Services the bot offers",
+        "settings.menu_hint": (
+            "The button is what the customer reads; the question is what the "
+            "bot answers. Write the question the way a customer would ask it."
+        ),
+        "settings.menu_item_label": "Button",
+        "settings.menu_item_question": "Question",
+        "settings.menu_add": "Add a service",
+        "settings.menu_remove": "Remove",
+        "settings.menu_limit": "At most {limit} services.",
+        "settings.profile_note": (
+            "The Telegram profile blurb is published by a separate command, "
+            "not on every save."
+        ),
         # Conversations screen
         "conversations.title": "Conversations",
         "conversations.intro": (
@@ -293,7 +350,7 @@ STRINGS: dict[str, dict[str, str]] = {
 }
 
 
-def translator(lang: str) -> Callable[[str], str]:
+def translator(lang: str) -> Callable[..., str]:
     """Build the ``t`` function a template gets.
 
     Args:
@@ -302,11 +359,15 @@ def translator(lang: str) -> Callable[[str], str]:
     Returns:
         A lookup function that raises KeyError for a missing key rather than
         silently rendering the key itself — a raw key in a customer's page is
-        a missing translation that should be caught, not hidden.
+        a missing translation that should be caught, not hidden. Keyword
+        arguments are substituted into the string with ``str.format``, so a
+        number that also exists in the code (the menu size limit) can be
+        stated in the copy without being written twice.
     """
 
-    def t(key: str) -> str:
-        return STRINGS[lang][key]
+    def t(key: str, **kwargs: object) -> str:
+        text = STRINGS[lang][key]
+        return text.format(**kwargs) if kwargs else text
 
     return t
 

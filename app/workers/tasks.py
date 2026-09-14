@@ -6,6 +6,8 @@ response never waits on I/O beyond a couple of Redis round-trips.
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -16,7 +18,10 @@ from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.logging import configure_logging
 from app.models.message import Message
-from app.services.channels import send_presence, send_reply
+from app.models.tenant import Tenant
+from app.services.bot_menu import load_bot_config, question_for
+from app.services.channels import answer_callback_query, send_presence, send_reply
+from app.services.commands import render_command
 from app.services.conversations import get_or_create_conversation
 from app.services.debounce import drain_buffer
 from app.services.llm import LLMError
@@ -224,6 +229,46 @@ async def _combine_burst(
     return "\n".join(parts).strip(), media_type
 
 
+@asynccontextmanager
+async def _customer_feedback(channel: str, peer: str) -> AsyncIterator[None]:
+    """Keep the customer informed for as long as the block takes.
+
+    Wraps the wait between "message received" and "reply delivered" with a
+    typing indicator and a slow-path acknowledgement, and stops both when the
+    block exits. Extracted from ``flush_session`` because a menu tap goes
+    through the same tens-of-seconds model chain and needs the same cover —
+    and because the presence-failure warning below is too subtle to want a
+    second copy of.
+
+    Args:
+        channel: Messaging channel.
+        peer: Channel-side recipient.
+    """
+    stop = asyncio.Event()
+    presence_health: list[bool] = []
+    tasks = [
+        asyncio.create_task(_keep_typing(channel, peer, stop, presence_health)),
+        asyncio.create_task(_acknowledge_if_slow(channel, peer, stop)),
+    ]
+    try:
+        yield
+    finally:
+        stop.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # Logged once per wait rather than per attempt: the useful signal is
+        # "this channel never showed presence", and repeating it every four
+        # seconds would bury the reply outcome it sits next to.
+        if presence_health and not any(presence_health):
+            logger.warning(
+                "reply.presence_failed channel=%s peer=%s attempts=%d",
+                channel,
+                peer,
+                len(presence_health),
+            )
+
+
 async def flush_session(
     ctx: dict[str, Any],
     tenant_id: str,
@@ -255,13 +300,7 @@ async def flush_session(
     # experiences, from "message received" to "reply delivered", instead of only
     # the model call at the far end of it. Without it the customer's 30-60s wait
     # becomes 35-65s with no additional signal.
-    stop = asyncio.Event()
-    presence_health: list[bool] = []
-    feedback = [
-        asyncio.create_task(_keep_typing(channel, peer, stop, presence_health)),
-        asyncio.create_task(_acknowledge_if_slow(channel, peer, stop)),
-    ]
-    try:
+    async with _customer_feedback(channel, peer):
         combined, media_type = await _combine_burst(messages, channel=channel, peer=peer)
 
         # Nothing here the model could answer. A voice note that failed to
@@ -324,21 +363,6 @@ async def flush_session(
             outcome = await _reply_and_deliver(
                 session, tenant_uuid, conversation_id, channel, peer
             )
-    finally:
-        stop.set()
-        for task in feedback:
-            task.cancel()
-        await asyncio.gather(*feedback, return_exceptions=True)
-        # Logged once per flush rather than per attempt: the useful signal is
-        # "this channel never showed presence", and repeating it every four
-        # seconds would bury the reply outcome it sits next to.
-        if presence_health and not any(presence_health):
-            logger.warning(
-                "reply.presence_failed channel=%s peer=%s attempts=%d",
-                channel,
-                peer,
-                len(presence_health),
-            )
 
     # The acknowledgement has already promised a reply, so failing silently now
     # is worse than never having spoken. Say something instead.
@@ -351,6 +375,142 @@ async def flush_session(
         "bundled": len(messages),
         "conversation_id": str(conversation_id),
         "characters": len(combined),
+        **outcome,
+    }
+
+
+async def handle_command(
+    ctx: dict[str, Any],
+    tenant_id: str,
+    channel: str,
+    peer: str,
+    command: str,
+) -> dict[str, Any]:
+    """Answer a bot command with the tenant's greeting and services menu.
+
+    Persists nothing. A greeting is not a conversation turn, and writing it
+    into the history would feed the same welcome back to the model as context
+    on every reply that follows.
+
+    Args:
+        ctx: ARQ worker context.
+        tenant_id: Owning tenant, as a string UUID.
+        channel: Messaging channel.
+        peer: Channel-side user identifier.
+        command: Lowercased command name, already known to be one we answer.
+
+    Returns:
+        A summary dict; ``send_failed`` when the channel rejected the message.
+    """
+    async with async_session_factory() as session:
+        tenant = await session.get(Tenant, UUID(tenant_id))
+        if tenant is None:
+            logger.warning(
+                "command.unknown_tenant tenant=%s command=%s", tenant_id, command
+            )
+            return {"status": "no_tenant", "command": command}
+        config = load_bot_config(tenant)
+
+    text, keyboard = render_command(config, command, channel=channel)
+    sent = await send_reply(channel, peer, text, reply_markup=keyboard)
+    logger.info(
+        "command.sent tenant=%s channel=%s peer=%s command=%s menu_items=%d sent=%s",
+        tenant_id,
+        channel,
+        peer,
+        command,
+        len(config.menu),
+        sent,
+    )
+    return {
+        "status": "sent" if sent else "send_failed",
+        "command": command,
+        "menu_items": len(config.menu),
+    }
+
+
+async def handle_menu_tap(
+    ctx: dict[str, Any],
+    tenant_id: str,
+    channel: str,
+    peer: str,
+    callback_id: str,
+    data: str,
+) -> dict[str, Any]:
+    """Answer a tapped menu button through the normal reply path.
+
+    The tap is answered by the bot's real brain, not a canned string. The menu
+    is a shortcut into the same knowledge base, so an answer given here cannot
+    drift from what the bot would say if the customer had typed the question —
+    at the cost of the full RAG and model chain, which is what the typing
+    indicator and the acknowledgement exist to cover.
+
+    The resolved question is persisted as a real user turn: as far as the
+    conversation is concerned the customer did ask it, and leaving it out would
+    give the model an answer with no question in front of it.
+
+    Args:
+        ctx: ARQ worker context.
+        tenant_id: Owning tenant, as a string UUID.
+        channel: Messaging channel.
+        peer: Channel-side user identifier.
+        callback_id: Telegram's id for this callback.
+        data: The raw ``callback_data`` string from the button.
+
+    Returns:
+        A summary dict. ``stale`` when the menu changed under the tap.
+    """
+    # Answered before anything else: Telegram spins the button until this
+    # lands, and the model chain behind the reply takes tens of seconds.
+    await answer_callback_query(callback_id)
+
+    tenant_uuid = UUID(tenant_id)
+    async with async_session_factory() as session:
+        tenant = await session.get(Tenant, tenant_uuid)
+        if tenant is None:
+            logger.warning("menu.unknown_tenant tenant=%s data=%s", tenant_id, data)
+            return {"status": "no_tenant"}
+        config = load_bot_config(tenant)
+
+    question = question_for(config.menu, data)
+    if question is None:
+        # The button no longer points at anything. Asking the question now at
+        # that position would answer something the customer never chose.
+        await send_reply(channel, peer, settings.menu_expired_text)
+        logger.info(
+            "menu.stale tenant=%s channel=%s peer=%s data=%s", tenant_id, channel, peer, data
+        )
+        return {"status": "stale"}
+
+    async with _customer_feedback(channel, peer):
+        async with async_session_factory() as session:
+            conversation = await get_or_create_conversation(
+                session, tenant_uuid, channel, peer
+            )
+            session.add(
+                Message(
+                    tenant_id=tenant_uuid,
+                    conversation_id=conversation.id,
+                    role="user",
+                    content=question,
+                )
+            )
+            await session.commit()
+            conversation_id = conversation.id
+
+        async with async_session_factory() as session:
+            outcome = await _reply_and_deliver(
+                session, tenant_uuid, conversation_id, channel, peer
+            )
+
+    if outcome.get("reply") in ("llm_failed", "error"):
+        await send_reply(channel, peer, settings.failure_text)
+        logger.info("menu.failure_notice_sent channel=%s peer=%s", channel, peer)
+
+    return {
+        "status": "ok",
+        "conversation_id": str(conversation_id),
+        "question": question,
         **outcome,
     }
 
@@ -382,7 +542,7 @@ class WorkerSettings:
         .venv/bin/arq app.workers.tasks.WorkerSettings
     """
 
-    functions = [flush_session]
+    functions = [flush_session, handle_command, handle_menu_tap]
     on_startup = _on_startup
     on_shutdown = _on_shutdown
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
@@ -395,4 +555,4 @@ class WorkerSettings:
     keep_result = 3600
 
 
-__all__ = ["WorkerSettings", "flush_session"]
+__all__ = ["WorkerSettings", "flush_session", "handle_command", "handle_menu_tap"]

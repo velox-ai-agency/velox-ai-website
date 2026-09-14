@@ -195,3 +195,36 @@ async def get_or_create_default_tenant(session: AsyncSession) -> Tenant:
     return await get_or_create_tenant(
         session, settings.default_tenant_slug, name="Default Workspace"
     )
+
+
+async def merge_tenant_settings(
+    session: AsyncSession, tenant: Tenant, patch: dict
+) -> Tenant:
+    """Merge a patch into a tenant's settings JSON and commit.
+
+    The single place tenant settings are written, because there is a trap in
+    doing it anywhere else: SQLAlchemy tracks a JSON column by identity, so
+    ``tenant.settings["bot"] = ...`` does not mark it dirty and no UPDATE is
+    ever emitted. The write appears to succeed and vanishes. Assigning a *new*
+    dict — which this does — is what makes it persist.
+
+    Merging rather than replacing is the other half. Three settings are read
+    from this column (``system_prompt`` and ``models`` in the reply path, and
+    ``bot`` for presentation); a caller that assigned ``{"bot": ...}`` would
+    silently delete a tenant's model override or its custom prompt.
+
+    Args:
+        session: Open database session.
+        tenant: The tenant to update.
+        patch: Top-level keys to set. Keys absent from the patch are kept.
+
+    Returns:
+        The tenant, with the merged settings committed.
+    """
+    merged = {**(tenant.settings or {}), **patch}
+    tenant.settings = merged
+    await session.commit()
+    logger.info(
+        "tenant.settings_updated slug=%s keys=%s", tenant.slug, sorted(patch)
+    )
+    return tenant

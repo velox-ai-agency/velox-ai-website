@@ -26,10 +26,17 @@ from app.portal.deps import TOKEN_COOKIE, current_tenant
 from app.portal.templates import render, resolve_language
 from app.services import conversations as conversation_service
 from app.services import documents as document_service
+from app.services.bot_menu import (
+    MAX_MENU_ITEMS,
+    BotConfig,
+    load_bot_config,
+    parse_menu_rows,
+)
 from app.services.embeddings import EmbeddingError
 from app.services.extraction import ExtractionError, extract
 from app.services.llm import LLMError
 from app.services.replies import preview_reply
+from app.services.tenants import merge_tenant_settings
 
 logger = logging.getLogger(__name__)
 
@@ -494,19 +501,58 @@ async def settings_page(
     request: Request,
     tenant: Tenant = Depends(current_tenant),
 ):
-    """Shop name and dialect — the two things the owner can change."""
-    # Attributes read while the instance is live, before the POST path's
-    # writes can expire it.
+    """Everything the owner can change about how their bot behaves."""
+    config = load_bot_config(tenant)
     return render(
         request,
         "settings.html",
         resolve_language(request),
         tenant_name=tenant.name,
         active_nav="settings",
-        current_name=tenant.name,
-        current_dialect=tenant.dialect if tenant.dialect in ("egyptian", "gulf") else "egyptian",
         saved=False,
+        **settings_context(
+            tenant,
+            config,
+            # An unset welcome is rendered as an empty box, not as the default
+            # text: showing the fallback as if the owner had written it would
+            # make "clear the box to get the default" impossible to express.
+            welcome=_configured(tenant, "welcome"),
+            description=_configured(tenant, "description"),
+        ),
     )
+
+
+def _configured(tenant: Tenant, key: str) -> str:
+    """Read a raw ``bot`` string as the owner typed it, possibly empty.
+
+    Separate from :func:`load_bot_config`, which substitutes defaults. The
+    editor needs the value that was actually stored — otherwise saving the
+    form once would silently bake today's default into the tenant's settings.
+    """
+    settings_json = tenant.settings if isinstance(tenant.settings, dict) else {}
+    bot = settings_json.get("bot")
+    if not isinstance(bot, dict):
+        return ""
+    value = bot.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def settings_context(
+    tenant: Tenant, config: BotConfig, *, welcome: str, description: str
+) -> dict:
+    """Build the template context the settings screen renders from."""
+    return {
+        "current_name": tenant.name,
+        "current_dialect": (
+            tenant.dialect if tenant.dialect in ("egyptian", "gulf") else "egyptian"
+        ),
+        "current_welcome": welcome,
+        "current_description": description,
+        "current_menu": [
+            {"label": item.label, "question": item.question} for item in config.menu
+        ],
+        "menu_limit": MAX_MENU_ITEMS,
+    }
 
 
 @router.post("/settings")
@@ -514,28 +560,47 @@ async def save_settings(
     request: Request,
     name: str = Form(...),
     dialect: str = Form(...),
+    welcome: str = Form(default=""),
+    description: str = Form(default=""),
+    menu_label: list[str] = Form(default=[]),
+    menu_question: list[str] = Form(default=[]),
     tenant: Tenant = Depends(current_tenant),
     session: AsyncSession = Depends(get_db),
 ):
-    """Update the shop name and reply dialect."""
+    """Update the shop name, dialect, and how the bot presents itself."""
     lang = resolve_language(request)
     if dialect not in ("egyptian", "gulf"):
         dialect = "egyptian"
     tenant.name = name.strip() or tenant.name
     tenant.dialect = dialect
-    await session.commit()
+
+    # Written through the merge helper rather than assigned here: the settings
+    # column also holds this tenant's model chain and custom prompt, and a
+    # direct assignment would delete them.
+    bot = {
+        "welcome": welcome.strip(),
+        "description": description.strip(),
+        "menu": parse_menu_rows(menu_label, menu_question),
+    }
+    await merge_tenant_settings(session, tenant, {"bot": bot})
+
     logger.info(
-        "portal.settings_saved tenant=%s dialect=%s", tenant.id, dialect
+        "portal.settings_saved tenant=%s dialect=%s menu_items=%d",
+        tenant.id,
+        dialect,
+        len(bot["menu"]),
     )
+    config = load_bot_config(tenant)
     return render(
         request,
         "settings.html",
         lang,
         tenant_name=tenant.name,
         active_nav="settings",
-        current_name=tenant.name,
-        current_dialect=tenant.dialect,
         saved=True,
+        **settings_context(
+            tenant, config, welcome=bot["welcome"], description=bot["description"]
+        ),
     )
 
 
