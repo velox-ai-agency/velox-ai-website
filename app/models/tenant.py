@@ -1,13 +1,19 @@
 """Tenant model — represents an organization using Velox-AI."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, Boolean, String, Text, func
+from sqlalchemy import JSON, Boolean, String, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+if TYPE_CHECKING:
+    # Forward reference for the relationship() target below; imported only for
+    # type-checking so the models can reference each other without a cycle.
+    from app.models.conversation import Conversation
 
 
 class Tenant(Base):

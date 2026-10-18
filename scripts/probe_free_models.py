@@ -241,7 +241,7 @@ async def main() -> int:
         candidates = await list_free_models()
         print(f"{len(candidates)} free chat model(s) in the OpenRouter catalogue")
 
-    print(f"\n--- time to first token (trivial prompt: pure queue) ---")
+    print("\n--- time to first token (trivial prompt: pure queue) ---")
     results = await sweep(candidates, args.concurrency)
 
     order = ranked(results)

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.health import router as health_router
+from app.api.ffmpeg import router as ffmpeg_router
 from app.api.portal import router as portal_router
 from app.api.webhooks import router as webhook_router
 from app.core.arq import close_arq_pool
@@ -128,6 +129,7 @@ if settings.cors_origin_list:
 
 app.include_router(webhook_router)
 app.include_router(health_router)
+app.include_router(ffmpeg_router)
 app.include_router(chat_router)
 if settings.portal_enabled:
     app.include_router(portal_router)

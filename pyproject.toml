@@ -23,6 +23,9 @@ dependencies = [
     "python-multipart>=0.0.20",
     "pypdf>=6.0.0",
     "openpyxl>=3.1.0",
+    # Seedance 2.5 video generation for 07-youtube-videos. Official server-side
+    # SDK; reads KEY_ID:KEY_SECRET from HF_KEY and keeps it off the client.
+    "higgsfield-client>=0.2.0",
 ]
 
 [project.optional-dependencies]

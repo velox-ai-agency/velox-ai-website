@@ -39,7 +39,7 @@ async def main() -> int:
         tables = await conn.fetch(
             "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
         )
-        print(f"[OK]   Connected to 'evolution' DB as user 'evolution'")
+        print("[OK]   Connected to 'evolution' DB as user 'evolution'")
         print(f"[OK]   Tables created by Evolution API: {len(tables)}")
         for t in tables[:15]:
             print(f"         - {t['tablename']}")

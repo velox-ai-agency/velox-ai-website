@@ -5,7 +5,6 @@ non-200s and disable endpoints that keep failing, so a crash here costs the
 tenant its channel — not just one message.
 """
 
-import pytest
 
 import app.services.debounce as debounce_module
 from app.core.redis import get_redis

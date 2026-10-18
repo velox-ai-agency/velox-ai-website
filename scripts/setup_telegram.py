@@ -128,7 +128,7 @@ async def call(method: str, *, token: str, payload: dict | None = None) -> dict:
         raise RuntimeError(f"could not reach the Telegram API: {exc}") from exc
     try:
         body = response.json()
-    except ValueError:
+    except ValueError as exc:
         raise RuntimeError(f"Telegram returned {response.status_code}, not JSON") from exc
     if not body.get("ok"):
         raise RuntimeError(f"{body.get('error_code')}: {body.get('description')}")

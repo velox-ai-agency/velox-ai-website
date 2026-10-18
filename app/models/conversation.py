@@ -1,13 +1,20 @@
 """Conversation model — represents a chat session."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import ForeignKey, String, Text, func
+from sqlalchemy import ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+if TYPE_CHECKING:
+    # Forward references for the relationship() targets below. Imported only for
+    # type-checking so the models can reference each other without a cycle.
+    from app.models.message import Message
+    from app.models.tenant import Tenant
 
 
 class Conversation(Base):

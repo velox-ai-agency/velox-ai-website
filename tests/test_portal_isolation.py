@@ -13,12 +13,11 @@ from sqlalchemy import select
 from app.core.database import async_session_factory
 
 from app.models.document import Document
-from app.models.knowledge_base import KnowledgeBase
 from app.models.tenant import Tenant
 from app.portal.deps import TOKEN_COOKIE
 from app.portal.tokens import ensure_portal_salt, issue_token
 from app.services.documents import save_document
-from tests.conftest import TEST_PEER, TEST_PORTAL_SECRET, seed_conversation
+from tests.conftest import TEST_PEER, seed_conversation
 
 
 async def _make_document(tenant_id: UUID, title: str) -> UUID:
